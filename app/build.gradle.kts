@@ -48,6 +48,16 @@ val hasReleaseSigning = resolvedReleaseStoreFile != null &&
     releaseKeyAlias.isNotEmpty() &&
     releaseKeyPwd.isNotEmpty()
 
+val resolvedVersionCode = providers.gradleProperty("appVersionCode")
+    .map { it.trim().toInt() }
+    .orElse(10)
+    .get()
+val resolvedVersionName = providers.gradleProperty("appVersionName")
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+    .orElse("1.0.0")
+    .get()
+
 android {
     namespace = "com.qingyue.reader"
     compileSdk = 35
@@ -56,8 +66,8 @@ android {
         applicationId = "com.qingyue.reader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

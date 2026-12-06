@@ -3,6 +3,7 @@ package com.qingyue.reader.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -22,7 +23,8 @@ data class UserPreferences(
     val fontSizeSp: Float = 19f,
     val lineHeightMultiplier: Float = 1.75f,
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
-    val recentSearches: List<String> = emptyList()
+    val recentSearches: List<String> = emptyList(),
+    val hasSeenReaderSwipeGuide: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -34,6 +36,11 @@ class UserPreferencesRepository(private val context: Context) {
         val LINE_HEIGHT = floatPreferencesKey("line_height_multiplier")
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
+        val READER_SWIPE_GUIDE_SEEN = booleanPreferencesKey("reader_swipe_guide_seen")
+    }
+
+    val hasSeenReaderSwipeGuideFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[Keys.READER_SWIPE_GUIDE_SEEN] ?: false
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -49,7 +56,8 @@ class UserPreferencesRepository(private val context: Context) {
             fontSizeSp = (prefs[Keys.FONT_SIZE_SP] ?: 19f).coerceIn(14f, 30f),
             lineHeightMultiplier = (prefs[Keys.LINE_HEIGHT] ?: 1.75f).coerceIn(1.35f, 2.3f),
             appThemeMode = AppThemeMode.fromId(prefs[Keys.APP_THEME_MODE]),
-            recentSearches = decodeSearches(prefs[Keys.RECENT_SEARCHES])
+            recentSearches = decodeSearches(prefs[Keys.RECENT_SEARCHES]),
+            hasSeenReaderSwipeGuide = prefs[Keys.READER_SWIPE_GUIDE_SEEN] ?: false
         )
     }
 
@@ -100,6 +108,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun clearRecentSearches() {
         context.dataStore.edit { it.remove(Keys.RECENT_SEARCHES) }
+    }
+
+    suspend fun markReaderSwipeGuideSeen() {
+        context.dataStore.edit { it[Keys.READER_SWIPE_GUIDE_SEEN] = true }
     }
 
     private fun decodeSearches(raw: String?): List<String> {

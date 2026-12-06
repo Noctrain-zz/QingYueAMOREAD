@@ -2,7 +2,9 @@ package com.qingyue.reader.ui.screens
 
 import android.app.Activity
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -10,6 +12,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,6 +39,7 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -58,11 +64,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -70,10 +78,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -101,12 +115,21 @@ import com.qingyue.reader.data.model.ParagraphToken
 import com.qingyue.reader.data.model.ReaderTheme
 import com.qingyue.reader.data.remote.SiteParser
 import com.qingyue.reader.data.repository.BookRepository
+import com.qingyue.reader.ui.components.ChapterSwipeDirection
+import com.qingyue.reader.ui.components.ChapterSwipeOutcome
+import com.qingyue.reader.ui.components.ReaderSwipeGuideOverlay
+import com.qingyue.reader.ui.components.evaluateChapterSwipe
+import com.qingyue.reader.ui.components.isHorizontalChapterGesture
+import com.qingyue.reader.ui.components.isVerticalScrollGesture
 import com.qingyue.reader.ui.reader.InkTintTransformation
 import com.qingyue.reader.ui.theme.ReaderPalette
 import com.qingyue.reader.ui.theme.readerPaletteFor
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private sealed interface ReaderRow {
     data class ChapterHeader(
@@ -139,7 +162,10 @@ fun ReaderScreen(
 ) {
     val scope = rememberCoroutineScope()
     val view = LocalView.current
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
+    val hasSeenSwipeGuide by repository.preferences.hasSeenReaderSwipeGuideFlow.collectAsState(initial = true)
     val palette = readerPaletteFor(prefs.readerTheme)
     val isBookmarked by repository.observeIsBookmarked(bookId).collectAsState(initial = false)
 
@@ -159,11 +185,39 @@ fun ReaderScreen(
 
     var showControls by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
+    var showSwipeGuide by remember { mutableStateOf(false) }
+    var guideTriggeredThisSession by remember { mutableStateOf(false) }
     var pendingRestoreOffset by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var chapterLoadJob by remember { mutableStateOf<Job?>(null) }
+    var bookDetailJob by remember { mutableStateOf<Job?>(null) }
+
+    var swipeDragPx by remember { mutableFloatStateOf(0f) }
+    var isHorizontalSwiping by remember { mutableStateOf(false) }
+    var boundaryTip by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
     val tocListState = rememberLazyListState()
     val imageAspectRatios = remember { mutableStateMapOf<String, Float>() }
+
+    LaunchedEffect(boundaryTip) {
+        if (boundaryTip != null) {
+            delay(1800L)
+            boundaryTip = null
+        }
+    }
+
+    LaunchedEffect(hasSeenSwipeGuide, isLoadingInitial, loadedChapters.isNotEmpty()) {
+        if (!hasSeenSwipeGuide && !guideTriggeredThisSession && !isLoadingInitial && loadedChapters.isNotEmpty()) {
+            delay(350L)
+            guideTriggeredThisSession = true
+            showSwipeGuide = true
+        }
+    }
+
+    val dismissSwipeGuide: () -> Unit = {
+        showSwipeGuide = false
+        scope.launch { repository.preferences.markReaderSwipeGuideSeen() }
+    }
 
     // Auto-hide reader controls as soon as user starts scrolling
     LaunchedEffect(listState.isScrollInProgress) {
@@ -201,25 +255,55 @@ fun ReaderScreen(
         return if (idx >= 0) idx else 0
     }
 
-    fun openChapterFresh(targetChapterId: String, restoreOffset: Boolean) {
-        if (bookDetail == null) {
-            scope.launch {
-                val detail = runCatching { repository.getBookDetail(bookId, 1) }.getOrNull()
-                if (detail != null) {
-                    bookDetail = detail
-                    catalogChapters = detail.chapters
-                    catalogCurrentPage = detail.currentPage
-                    catalogTotalPages = detail.totalPages
-                    catalogNextUrl = detail.nextPageUrl
-                }
+    fun ensureBookDetailLoadedAsync() {
+        if (bookDetail != null || bookDetailJob?.isActive == true) return
+        bookDetailJob = scope.launch {
+            val detail = runCatching { repository.getBookDetail(bookId, 1) }.getOrNull()
+            if (detail != null) {
+                bookDetail = detail
+                catalogChapters = detail.chapters
+                catalogCurrentPage = detail.currentPage
+                catalogTotalPages = detail.totalPages
+                catalogNextUrl = detail.nextPageUrl
             }
         }
+    }
 
-        scope.launch {
+    fun openChapterFresh(targetChapterId: String, restoreOffset: Boolean) {
+        chapterLoadJob?.cancel()
+        appendNextError = null
+        errorMessage = null
+
+        val inMemory = loadedChapters.firstOrNull {
+            it.chapterId == targetChapterId && it.paragraphs.isNotEmpty()
+        } ?: repository.getCachedChapterInMemory(targetChapterId)
+
+        if (inMemory != null && inMemory.paragraphs.isNotEmpty()) {
+            loadedChapters = listOf(inMemory)
+            isLoadingInitial = false
+            isLoadingSubPages = false
+            chapterLoadJob = scope.launch {
+                if (restoreOffset) {
+                    val saved = repository.getHistoryForBook(bookId)
+                    if (saved != null && saved.lastChapterId == targetChapterId) {
+                        val safeIdx = saved.scrollItemIndex.coerceAtLeast(0)
+                        pendingRestoreOffset = safeIdx to saved.scrollItemOffset
+                    } else {
+                        pendingRestoreOffset = null
+                        listState.scrollToItem(0, 0)
+                    }
+                } else {
+                    pendingRestoreOffset = null
+                    listState.scrollToItem(0, 0)
+                }
+                ensureBookDetailLoadedAsync()
+            }
+            return
+        }
+
+        chapterLoadJob = scope.launch {
             isLoadingInitial = true
             isLoadingSubPages = false
-            appendNextError = null
-            errorMessage = null
             if (restoreOffset) {
                 val saved = repository.getHistoryForBook(bookId)
                 if (saved != null && saved.lastChapterId == targetChapterId) {
@@ -239,6 +323,7 @@ fun ReaderScreen(
                 if (pendingRestoreOffset == null) {
                     listState.scrollToItem(0, 0)
                 }
+                ensureBookDetailLoadedAsync()
 
                 if (stage1.remainingPageUrls.isNotEmpty()) {
                     isLoadingSubPages = true
@@ -259,6 +344,7 @@ fun ReaderScreen(
             }.onFailure {
                 errorMessage = it.message ?: "章节加载失败"
                 isLoadingInitial = false
+                ensureBookDetailLoadedAsync()
             }
         }
     }
@@ -450,6 +536,57 @@ fun ReaderScreen(
     val nextChapterId = activeChapter?.let { ch ->
         resolveNextChapterId(ch, catalogChapters)
     }
+    val prevChapterTitle = remember(prevChapterId, catalogChapters, bookDisplayTitle) {
+        prevChapterId?.let { id ->
+            catalogChapters.firstOrNull { it.chapterId == id }
+                ?.let { SiteParser.cleanChapterTitle(it.title, bookDisplayTitle) }
+        }
+    }
+    val nextChapterTitle = remember(nextChapterId, catalogChapters, bookDisplayTitle) {
+        nextChapterId?.let { id ->
+            catalogChapters.firstOrNull { it.chapterId == id }
+                ?.let { SiteParser.cleanChapterTitle(it.title, bookDisplayTitle) }
+        }
+    }
+
+    // Quietly prefetch adjacent chapters after current text renders smoothly
+    LaunchedEffect(activeChapter?.chapterId, isLoadingInitial, isLoadingSubPages, nextChapterId, prevChapterId) {
+        if (isLoadingInitial || isLoadingSubPages || activeChapter == null) return@LaunchedEffect
+        delay(450L)
+        nextChapterId?.let { repository.prefetchChapter(it) }
+        prevChapterId?.let { repository.prefetchChapter(it) }
+    }
+
+    val currentPrevIdState = rememberUpdatedState(prevChapterId)
+    val currentNextIdState = rememberUpdatedState(nextChapterId)
+    val currentShowControlsState = rememberUpdatedState(showControls)
+    val currentShowTocState = rememberUpdatedState(showTocSheet)
+    val currentShowGuideState = rememberUpdatedState(showSwipeGuide)
+    val currentCanSwipeState = rememberUpdatedState(!isLoadingInitial && loadedChapters.isNotEmpty())
+
+    val edgeExclusionPx = remember(density) { with(density) { 24.dp.toPx() } }
+    val swipeThresholdPx = remember(density) { with(density) { 76.dp.toPx() } }
+    val swipeHintStartPx = remember(density) { with(density) { 14.dp.toPx() } }
+    val maxVisualShiftPx = remember(density) { with(density) { 26.dp.toPx() } }
+
+    val animatedTranslationXState = animateFloatAsState(
+        targetValue = if (isHorizontalSwiping) {
+            (swipeDragPx * 0.24f).coerceIn(-maxVisualShiftPx, maxVisualShiftPx)
+        } else {
+            0f
+        },
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "readerSwipeTranslationX"
+    )
+    val showRightSwipeHint by remember(swipeHintStartPx) {
+        derivedStateOf { isHorizontalSwiping && swipeDragPx > swipeHintStartPx }
+    }
+    val showLeftSwipeHint by remember(swipeHintStartPx) {
+        derivedStateOf { isHorizontalSwiping && swipeDragPx < -swipeHintStartPx }
+    }
+    val swipeReady by remember(swipeThresholdPx) {
+        derivedStateOf { abs(swipeDragPx) >= swipeThresholdPx }
+    }
 
     Box(
         modifier = Modifier
@@ -457,8 +594,96 @@ fun ReaderScreen(
             .background(palette.background)
             .pointerInput(Unit) {
                 detectTapGestures(
-                    onTap = { showControls = !showControls }
+                    onTap = {
+                        if (!showSwipeGuide) {
+                            showControls = !showControls
+                        }
+                    }
                 )
+            }
+            .pointerInput(edgeExclusionPx, swipeThresholdPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val canHandle = currentCanSwipeState.value &&
+                        !currentShowControlsState.value &&
+                        !currentShowTocState.value &&
+                        !currentShowGuideState.value &&
+                        down.position.x > edgeExclusionPx &&
+                        down.position.x < (size.width - edgeExclusionPx)
+                    if (!canHandle) return@awaitEachGesture
+
+                    val pointerId = down.id
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedHorizontal = false
+                    var reachedThresholdHaptic = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (change.changedToUpIgnoreConsumed()) {
+                            break
+                        }
+
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+
+                        if (!lockedHorizontal) {
+                            if (change.isConsumed || isVerticalScrollGesture(totalDx, totalDy, touchSlop)) {
+                                break
+                            }
+                            if (isHorizontalChapterGesture(totalDx, totalDy, touchSlop)) {
+                                lockedHorizontal = true
+                                isHorizontalSwiping = true
+                                change.consume()
+                            }
+                        } else {
+                            change.consume()
+                            swipeDragPx = totalDx
+                            val crossed = abs(totalDx) >= swipeThresholdPx
+                            if (crossed && !reachedThresholdHaptic) {
+                                reachedThresholdHaptic = true
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } else if (!crossed) {
+                                reachedThresholdHaptic = false
+                            }
+                        }
+                    }
+
+                    if (lockedHorizontal) {
+                        when (
+                            val outcome = evaluateChapterSwipe(
+                                dragOffsetPx = totalDx,
+                                thresholdPx = swipeThresholdPx,
+                                hasPrev = currentPrevIdState.value != null,
+                                hasNext = currentNextIdState.value != null
+                            )
+                        ) {
+                            is ChapterSwipeOutcome.Switch -> {
+                                when (outcome.direction) {
+                                    ChapterSwipeDirection.PREV -> {
+                                        currentPrevIdState.value?.let { openChapterFresh(it, false) }
+                                    }
+                                    ChapterSwipeDirection.NEXT -> {
+                                        currentNextIdState.value?.let { openChapterFresh(it, false) }
+                                    }
+                                }
+                            }
+                            is ChapterSwipeOutcome.Boundary -> {
+                                boundaryTip = when (outcome.direction) {
+                                    ChapterSwipeDirection.PREV -> "已是第一章"
+                                    ChapterSwipeDirection.NEXT -> "已是最新章节"
+                                }
+                            }
+                            ChapterSwipeOutcome.None -> Unit
+                        }
+                    }
+
+                    swipeDragPx = 0f
+                    isHorizontalSwiping = false
+                }
             }
     ) {
         when {
@@ -508,7 +733,13 @@ fun ReaderScreen(
                 }
             }
             else -> {
-                Column(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = animatedTranslationXState.value
+                        }
+                ) {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
@@ -1004,6 +1235,74 @@ fun ReaderScreen(
                 }
             }
         }
+
+        // Edge pill feedback during horizontal chapter swipe
+        // Swiping right (dx > 0) pulls back to previous chapter on the left edge.
+        AnimatedVisibility(
+            visible = showRightSwipeHint,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 14.dp)
+        ) {
+            ChapterSwipeEdgePill(
+                isPrev = true,
+                ready = swipeReady,
+                hasTarget = prevChapterId != null,
+                targetTitle = prevChapterTitle,
+                palette = palette
+            )
+        }
+
+        // Swiping left (dx < 0) pulls in next chapter on the right edge.
+        AnimatedVisibility(
+            visible = showLeftSwipeHint,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 14.dp)
+        ) {
+            ChapterSwipeEdgePill(
+                isPrev = false,
+                ready = swipeReady,
+                hasTarget = nextChapterId != null,
+                targetTitle = nextChapterTitle,
+                palette = palette
+            )
+        }
+
+        // Boundary toast pill
+        AnimatedVisibility(
+            visible = boundaryTip != null,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 44.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = palette.text.copy(alpha = 0.9f),
+                shadowElevation = 6.dp
+            ) {
+                Text(
+                    text = boundaryTip.orEmpty(),
+                    color = palette.background,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        // First-time reader gesture guide overlay
+        ReaderSwipeGuideOverlay(
+            visible = showSwipeGuide,
+            palette = palette,
+            onDismiss = dismissSwipeGuide
+        )
     }
 
     if (showTocSheet) {
@@ -1291,4 +1590,81 @@ private fun resolvePrevChapterId(current: ChapterContent, catalog: List<ChapterI
         return catalog[idx - 1].chapterId
     }
     return current.prevChapterId
+}
+
+@Composable
+private fun ChapterSwipeEdgePill(
+    isPrev: Boolean,
+    ready: Boolean,
+    hasTarget: Boolean,
+    targetTitle: String?,
+    palette: ReaderPalette
+) {
+    val accent = Color(0xFFB84A44)
+    val bgColor = if (ready && hasTarget) accent else palette.barBackground.copy(alpha = 0.94f)
+    val fgColor = if (ready && hasTarget) Color.White else palette.text
+    val subColor = if (ready && hasTarget) Color.White.copy(alpha = 0.85f) else palette.secondaryText
+
+    val headline = when {
+        !hasTarget && isPrev -> "已是第一章"
+        !hasTarget && !isPrev -> "已是最新章节"
+        ready && isPrev -> "松手 · 上一章"
+        ready && !isPrev -> "松手 · 下一章"
+        isPrev -> "右滑 · 上一章"
+        else -> "左滑 · 下一章"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = bgColor,
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .widthIn(max = 188.dp)
+            .border(
+                width = if (ready && hasTarget) 0.dp else 0.7.dp,
+                color = palette.divider,
+                shape = RoundedCornerShape(16.dp)
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isPrev) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = null,
+                    tint = fgColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = headline,
+                    color = fgColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                if (hasTarget && !targetTitle.isNullOrBlank()) {
+                    Text(
+                        text = targetTitle,
+                        color = subColor,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (!isPrev) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = null,
+                    tint = fgColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
 }

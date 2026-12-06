@@ -18,6 +18,7 @@ import com.qingyue.reader.data.model.SiteCatalog
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.remote.SiteParser
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -26,6 +27,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 class BookRepository(
     private val siteClient: SiteClient,
@@ -37,8 +39,21 @@ class BookRepository(
     private val cacheDao = db.chapterCacheDao()
     private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val memoryCacheLock = Any()
+    private val memoryChapterCache = object : LinkedHashMap<String, ChapterContent>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ChapterContent>?): Boolean {
+            return size > MAX_MEMORY_CHAPTERS
+        }
+    }
+    private val pseudoStaticChapterRoute = ConcurrentHashMap<String, Boolean>()
+    private val inFlightPrefetches = ConcurrentHashMap<String, Deferred<ChapterContent>>()
+
+    @Volatile
+    private var lastActiveBaseUrl: String? = null
+
     companion object {
         private const val CACHE_KEY_PREFIX = "v2|"
+        private const val MAX_MEMORY_CHAPTERS = 12
     }
 
     init {
@@ -239,8 +254,95 @@ class BookRepository(
     }
 
     /**
+     * Synchronous in-memory chapter lookup for instant 0ms chapter switching.
+     */
+    fun getCachedChapterInMemory(chapterId: String, baseUrl: String? = null): ChapterContent? {
+        if (chapterId.isBlank()) return null
+        val targetBase = baseUrl ?: lastActiveBaseUrl
+        synchronized(memoryCacheLock) {
+            if (!targetBase.isNullOrBlank()) {
+                memoryChapterCache["$targetBase#$chapterId"]?.let { return it }
+            }
+            val suffix = "#$chapterId"
+            return memoryChapterCache.entries.lastOrNull { it.key.endsWith(suffix) }?.value
+        }
+    }
+
+    private fun putChapterInMemory(baseUrl: String, content: ChapterContent) {
+        if (baseUrl.isBlank() || content.paragraphs.isEmpty()) return
+        lastActiveBaseUrl = baseUrl
+        synchronized(memoryCacheLock) {
+            memoryChapterCache["$baseUrl#${content.chapterId}"] = content
+        }
+    }
+
+    /**
+     * Quietly warms memory + Room cache for adjacent chapters so horizontal swiping feels instant.
+     */
+    suspend fun prefetchChapter(chapterId: String) {
+        if (chapterId.isBlank()) return
+        val currentBase = preferences.getBaseUrl()
+        if (currentBase.isBlank()) return
+        lastActiveBaseUrl = currentBase
+
+        if (getCachedChapterInMemory(chapterId, currentBase) != null) return
+
+        val cacheKey = "$CACHE_KEY_PREFIX$currentBase#$chapterId"
+        val fromRoom = runCatching {
+            cacheDao.getByKey(cacheKey)?.let { cached ->
+                ChapterContent(
+                    chapterId = cached.chapterId,
+                    bookId = cached.bookId,
+                    bookTitle = cached.bookTitle,
+                    title = cached.title,
+                    prevChapterId = cached.prevChapterId,
+                    nextChapterId = cached.nextChapterId,
+                    paragraphs = ParagraphSerializer.deserialize(cached.serializedParagraphs)
+                )
+            }
+        }.getOrNull()
+        if (fromRoom != null && fromRoom.paragraphs.isNotEmpty()) {
+            putChapterInMemory(currentBase, fromRoom)
+            return
+        }
+
+        val prefetchKey = "$currentBase#$chapterId"
+        val existing = inFlightPrefetches[prefetchKey]
+        if (existing != null && existing.isActive) {
+            runCatching { existing.await() }
+            return
+        }
+
+        val deferred = persistenceScope.async {
+            try {
+                val stage1 = loadChapterFirstPageRemote(chapterId)
+                if (stage1.remainingPageUrls.isEmpty()) {
+                    stage1.content
+                } else {
+                    fetchChapterRemainingPages(
+                        chapterId = chapterId,
+                        activeBaseUrl = stage1.activeBaseUrl,
+                        baseContent = stage1.content,
+                        remainingPageUrls = stage1.remainingPageUrls
+                    )
+                }
+            } finally {
+                inFlightPrefetches.remove(prefetchKey)
+            }
+        }
+        val prev = inFlightPrefetches.putIfAbsent(prefetchKey, deferred)
+        val activeDeferred = if (prev != null) {
+            deferred.cancel()
+            prev
+        } else {
+            deferred
+        }
+        runCatching { activeDeferred.await() }
+    }
+
+    /**
      * Two-stage fast chapter loader:
-     * Stage 1 returns the first page immediately (or full cached chapter) so the reader displays text in ~1-2s.
+     * Stage 1 checks memory -> in-flight prefetch -> Room cache -> network first page.
      * Stage 2 ([fetchChapterRemainingPages]) loads remaining sub-pages concurrently and persists to cache.
      */
     suspend fun getChapterFirstPage(chapterId: String, forceRefresh: Boolean = false): ChapterLoadResult {
@@ -248,8 +350,23 @@ class BookRepository(
         if (currentBase.isBlank()) {
             throw IOException("尚未配置书源域名，请前往「设置 → 书源与网络」填写可用站点地址")
         }
-        val cacheKey = "$CACHE_KEY_PREFIX$currentBase#$chapterId"
+        lastActiveBaseUrl = currentBase
+
         if (!forceRefresh) {
+            getCachedChapterInMemory(chapterId, currentBase)?.let { inMemory ->
+                return ChapterLoadResult(inMemory, emptyList(), currentBase)
+            }
+
+            val prefetchKey = "$currentBase#$chapterId"
+            inFlightPrefetches[prefetchKey]?.let { inflight ->
+                val prefetched = runCatching { inflight.await() }.getOrNull()
+                if (prefetched != null && prefetched.paragraphs.isNotEmpty()) {
+                    putChapterInMemory(currentBase, prefetched)
+                    return ChapterLoadResult(prefetched, emptyList(), lastActiveBaseUrl ?: currentBase)
+                }
+            }
+
+            val cacheKey = "$CACHE_KEY_PREFIX$currentBase#$chapterId"
             cacheDao.getByKey(cacheKey)?.let { cached ->
                 val content = ChapterContent(
                     chapterId = cached.chapterId,
@@ -260,26 +377,48 @@ class BookRepository(
                     nextChapterId = cached.nextChapterId,
                     paragraphs = ParagraphSerializer.deserialize(cached.serializedParagraphs)
                 )
+                putChapterInMemory(currentBase, content)
                 return ChapterLoadResult(content, emptyList(), currentBase)
             }
         }
 
+        return loadChapterFirstPageRemote(chapterId)
+    }
+
+    private suspend fun loadChapterFirstPageRemote(chapterId: String): ChapterLoadResult {
         val (firstPage, activeBase) = withMirrorFailoverWithBase { baseUrl ->
-            val parsedStatic = try {
-                val html = siteClient.getHtml(baseUrl, "/view/$chapterId.html")
-                SiteParser.parseChapterPage(html, baseUrl, chapterId)
-            } catch (e: SiteClient.HttpStatusException) {
-                if (e.code != 404) throw e
+            val preferStatic = pseudoStaticChapterRoute[baseUrl] != false
+            val parsedStatic = if (preferStatic) {
+                try {
+                    val html = siteClient.getHtml(baseUrl, "/view/$chapterId.html")
+                    val parsed = SiteParser.parseChapterPage(html, baseUrl, chapterId)
+                    if (parsed.paragraphs.isNotEmpty()) {
+                        pseudoStaticChapterRoute[baseUrl] = true
+                        parsed
+                    } else {
+                        null
+                    }
+                } catch (e: SiteClient.HttpStatusException) {
+                    if (e.code != 404) throw e
+                    null
+                }
+            } else {
                 null
             }
-            if (parsedStatic != null && parsedStatic.paragraphs.isNotEmpty()) {
+
+            if (parsedStatic != null) {
                 parsedStatic
             } else {
                 val wapHtml = siteClient.getHtml(baseUrl, "/wap.php?action=article&id=$chapterId")
-                SiteParser.parseChapterPage(wapHtml, baseUrl, chapterId)
+                val parsedWap = SiteParser.parseChapterPage(wapHtml, baseUrl, chapterId)
+                if (preferStatic && parsedWap.paragraphs.isNotEmpty()) {
+                    pseudoStaticChapterRoute[baseUrl] = false
+                }
+                parsedWap
             }
         }
 
+        lastActiveBaseUrl = activeBase
         val content = ChapterContent(
             chapterId = chapterId,
             bookId = firstPage.bookId,
@@ -360,6 +499,7 @@ class BookRepository(
     }
 
     private suspend fun saveChapterToCache(baseUrl: String, content: ChapterContent) {
+        putChapterInMemory(baseUrl, content)
         cacheDao.upsert(
             ChapterCacheEntity(
                 cacheKey = "$CACHE_KEY_PREFIX$baseUrl#${content.chapterId}",
@@ -551,7 +691,12 @@ class BookRepository(
 
     suspend fun clearHistory() = historyDao.clearAll()
 
-    suspend fun clearChapterCache() = cacheDao.clearAll()
+    suspend fun clearChapterCache() {
+        synchronized(memoryCacheLock) {
+            memoryChapterCache.clear()
+        }
+        cacheDao.clearAll()
+    }
 
     suspend fun testDomainConnection(url: String): Result<Long> {
         val normalized = UserPreferencesRepository.normalizeBaseUrl(url)

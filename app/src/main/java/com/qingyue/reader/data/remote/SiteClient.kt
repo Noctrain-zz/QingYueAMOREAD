@@ -2,6 +2,7 @@ package com.qingyue.reader.data.remote
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Dns
@@ -22,9 +23,17 @@ import java.util.concurrent.TimeUnit
 class SiteClient {
 
     private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
+    private val dnsCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+    private val dnsCacheTtlMs = 5 * 60 * 1000L
 
     private val ipv4FirstDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
+            val now = System.currentTimeMillis()
+            val cached = dnsCache[hostname]
+            if (cached != null && (now - cached.first) < dnsCacheTtlMs && cached.second.isNotEmpty()) {
+                return cached.second
+            }
+
             val all = Dns.SYSTEM.lookup(hostname)
             val ipv4 = all.filterIsInstance<Inet4Address>()
             val ipv6 = all.filterIsInstance<Inet6Address>().filter { addr ->
@@ -32,7 +41,11 @@ class SiteClient {
                 val hex = addr.hostAddress.orEmpty().lowercase()
                 ipv4.isEmpty() || !hex.startsWith("2001:0:") && !hex.startsWith("2001::")
             }
-            return ipv4 + ipv6
+            val ordered = ipv4 + ipv6
+            if (ordered.isNotEmpty()) {
+                dnsCache[hostname] = now to ordered
+            }
+            return ordered
         }
     }
 
@@ -60,6 +73,7 @@ class SiteClient {
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(true)
