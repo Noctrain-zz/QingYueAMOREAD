@@ -1,0 +1,592 @@
+package com.qingyue.reader.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.qingyue.reader.data.model.BookSummary
+import com.qingyue.reader.data.model.HomeData
+import com.qingyue.reader.data.remote.SiteParser
+import com.qingyue.reader.data.repository.BookRepository
+import com.qingyue.reader.ui.components.AppleBookCover
+import com.qingyue.reader.ui.components.AppleDivider
+import com.qingyue.reader.ui.components.AppleErrorView
+import com.qingyue.reader.ui.components.AppleInsetGroupedCard
+import com.qingyue.reader.ui.components.AppleLoadingView
+import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DiscoverScreen(
+    repository: BookRepository,
+    bottomInsetPadding: Dp,
+    onOpenSearch: () -> Unit,
+    onOpenBook: (String) -> Unit,
+    onOpenAuthor: (authorId: String?, authorName: String) -> Unit,
+    onOpenBrowseCategory: (categoryId: String, order: String) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val colors = LocalAppleColors.current
+    val scope = rememberCoroutineScope()
+    var homeData by remember { mutableStateOf<HomeData?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun loadHome(refresh: Boolean = false) {
+        scope.launch {
+            if (refresh) isRefreshing = true else if (homeData == null) isLoading = true
+            errorMessage = null
+            runCatching { repository.getHome() }
+                .onSuccess { homeData = it }
+                .onFailure { errorMessage = it.message ?: "网络连接失败，请检查域名设置" }
+            isLoading = false
+            isRefreshing = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        loadHome(refresh = false)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+    ) {
+        when {
+            isLoading && homeData == null -> AppleLoadingView("正在连接书城...")
+            errorMessage != null && homeData == null -> AppleErrorView(
+                errorMessage = errorMessage!!,
+                onRetry = { loadHome(refresh = false) },
+                onOpenSettings = onOpenSettings
+            )
+            else -> {
+                val data = homeData ?: return@Column
+                PullToRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = { loadHome(refresh = true) },
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = bottomInsetPadding + 20.dp)
+                    ) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "发现",
+                                    style = MaterialTheme.typography.displaySmall,
+                                    color = colors.primaryText
+                                )
+                                IconButton(onClick = { loadHome(refresh = true) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "刷新",
+                                        tint = colors.secondaryText
+                                    )
+                                }
+                            }
+                        }
+
+                        // Apple-style Search Capsule
+                        item {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onOpenSearch),
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.pillFill
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        tint = colors.secondaryText,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "搜索书名或作者...",
+                                        color = colors.secondaryText,
+                                        fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        // Quick category pills
+                        item {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val quickCats = listOf(
+                                    "8" to "其他精选",
+                                    "2" to "都市言情",
+                                    "3" to "仙侠武侠",
+                                    "4" to "玄幻奇幻",
+                                    "1" to "穿越历史"
+                                )
+                                items(quickCats) { (catId, label) ->
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = colors.card,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable { onOpenBrowseCategory(catId, "0") }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = colors.primaryText,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Featured horizontal shelf (exclude hotFeatured to avoid duplicate entry right above it)
+                        val featuredId = data.hotFeatured?.bookId
+                        val shelfBooks = (data.featuredBanners + data.newBooks + data.finishedBooks)
+                            .distinctBy { it.bookId }
+                            .filter { it.bookId != featuredId }
+                            .take(10)
+                        if (shelfBooks.isNotEmpty()) {
+                            item {
+                                SectionHeader(title = "编辑精选", subtitle = "热门与新书风向")
+                            }
+                            item {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                ) {
+                                    items(shelfBooks, key = { it.bookId }) { book ->
+                                        Column(
+                                            modifier = Modifier
+                                                .width(114.dp)
+                                                .clickable { onOpenBook(book.bookId) }
+                                        ) {
+                                            AppleBookCover(
+                                                bookId = book.bookId,
+                                                title = book.title,
+                                                author = book.author,
+                                                coverUrl = book.coverUrl,
+                                                modifier = Modifier
+                                                    .width(114.dp)
+                                                    .height(154.dp),
+                                                cornerRadius = 10.dp
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Text(
+                                                text = book.title,
+                                                color = colors.primaryText,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                lineHeight = 17.sp
+                                            )
+                                            if (book.author.isNotBlank()) {
+                                                Text(
+                                                    text = book.author,
+                                                    color = colors.secondaryText,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Hot featured editorial card
+                        data.hotFeatured?.let { featured ->
+                            item {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                AppleInsetGroupedCard(
+                                    modifier = Modifier.padding(horizontal = 20.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onOpenBook(featured.bookId) }
+                                            .padding(16.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        AppleBookCover(
+                                            bookId = featured.bookId,
+                                            title = featured.title,
+                                            author = featured.author,
+                                            coverUrl = featured.coverUrl,
+                                            modifier = Modifier
+                                                .width(74.dp)
+                                                .height(102.dp),
+                                            cornerRadius = 8.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "今日焦点",
+                                                color = colors.accent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.8.sp
+                                            )
+                                            Spacer(modifier = Modifier.height(3.dp))
+                                            Text(
+                                                text = featured.title,
+                                                color = colors.primaryText,
+                                                fontSize = 17.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (featured.author.isNotBlank()) {
+                                                Text(
+                                                    text = featured.author,
+                                                    color = colors.accentBlue,
+                                                    fontSize = 13.sp,
+                                                    modifier = Modifier.clickable {
+                                                        onOpenAuthor(featured.authorId, featured.author)
+                                                    }
+                                                )
+                                            }
+                                            if (featured.summary.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                Text(
+                                                    text = featured.summary,
+                                                    color = colors.secondaryText,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 17.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Hot recommendations list
+                        if (data.hotList.isNotEmpty()) {
+                            item {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                SectionHeader(
+                                    title = "人气推荐",
+                                    subtitle = "书友热读短篇与连载",
+                                    actionLabel = "更多与翻页 ›",
+                                    onActionClick = { onOpenBrowseCategory("", "2") }
+                                )
+                            }
+                            item {
+                                AppleInsetGroupedCard(
+                                    modifier = Modifier.padding(horizontal = 20.dp)
+                                ) {
+                                    data.hotList.take(8).forEachIndexed { idx, book ->
+                                        CompactBookRow(
+                                            book = book,
+                                            onClick = { onOpenBook(book.bookId) },
+                                            onAuthorClick = {
+                                                onOpenAuthor(book.authorId, book.author)
+                                            }
+                                        )
+                                        if (idx < minOf(data.hotList.size, 8) - 1) {
+                                            AppleDivider(indent = 16.dp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Recent updates feed
+                        if (data.recentUpdates.isNotEmpty()) {
+                            item {
+                                Spacer(modifier = Modifier.height(16.dp))
+                                SectionHeader(
+                                    title = "最近更新",
+                                    subtitle = "实时同步最新章节",
+                                    actionLabel = "全部更新翻页 ›",
+                                    onActionClick = { onOpenBrowseCategory("", "0") }
+                                )
+                            }
+                            item {
+                                AppleInsetGroupedCard(
+                                    modifier = Modifier.padding(horizontal = 20.dp)
+                                ) {
+                                    data.recentUpdates.forEachIndexed { idx, book ->
+                                        UpdateBookRow(
+                                            book = book,
+                                            onClick = { onOpenBook(book.bookId) },
+                                            onAuthorClick = { authorId, authorName ->
+                                                onOpenAuthor(authorId, authorName)
+                                            }
+                                        )
+                                        if (idx < data.recentUpdates.lastIndex) {
+                                            AppleDivider(indent = 16.dp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(
+    title: String,
+    subtitle: String? = null,
+    actionLabel: String? = null,
+    onActionClick: (() -> Unit)? = null
+) {
+    val colors = LocalAppleColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Bottom
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.headlineSmall,
+                color = colors.primaryText
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    color = colors.secondaryText,
+                    fontSize = 13.sp
+                )
+            }
+        }
+        if (actionLabel != null && onActionClick != null) {
+            TextButton(onClick = onActionClick) {
+                Text(
+                    text = actionLabel,
+                    color = colors.accentBlue,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactBookRow(
+    book: BookSummary,
+    onClick: () -> Unit,
+    onAuthorClick: () -> Unit
+) {
+    val colors = LocalAppleColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val compactCat = book.category
+            .trim()
+            .takeIf { it.isNotBlank() && !it.contains("其他") && !it.contains("综合") }
+            ?.substringBefore("·")
+            ?.take(2)
+        if (!compactCat.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = colors.pillFill
+            ) {
+                Text(
+                    text = compactCat,
+                    color = colors.secondaryText,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+        }
+        Text(
+            text = book.title,
+            color = colors.primaryText,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (book.author.isNotBlank()) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = book.author,
+                color = colors.accentBlue,
+                fontSize = 13.sp,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(onClick = onAuthorClick)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(4.dp))
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = colors.tertiaryText,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+@Composable
+fun UpdateBookRow(
+    book: BookSummary,
+    onClick: () -> Unit,
+    onAuthorClick: ((authorId: String?, authorName: String) -> Unit)? = null
+) {
+    val colors = LocalAppleColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = book.title,
+                color = colors.primaryText,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            val rightMeta = book.updatedAt.ifBlank { book.status }
+            if (rightMeta.isNotBlank()) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = rightMeta,
+                    color = colors.secondaryText,
+                    fontSize = 12.sp
+                )
+            }
+        }
+        if (book.latestChapterTitle.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = SiteParser.cleanChapterTitle(book.latestChapterTitle, book.title),
+                color = colors.secondaryText,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (book.author.isNotBlank()) {
+                if (onAuthorClick != null) {
+                    Text(
+                        text = book.author,
+                        color = colors.accentBlue,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { onAuthorClick(book.authorId, book.author) }
+                            .padding(vertical = 1.dp)
+                    )
+                } else {
+                    Text(
+                        text = book.author,
+                        color = colors.tertiaryText,
+                        fontSize = 12.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+            if (book.wordCount.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = colors.pillFill
+                ) {
+                    Text(
+                        text = SiteParser.formatWordCount(book.wordCount),
+                        color = colors.secondaryText,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+    }
+}

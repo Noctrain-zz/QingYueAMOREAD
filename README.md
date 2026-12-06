@@ -1,0 +1,85 @@
+# QingYueAMOREAD · 情阅
+
+一款基于 Kotlin 与 Jetpack Compose 打造的纯原生 Android 极简小说阅读器。追求温润克制的排版美学与流畅轻快的交互体验，不含冗余广告与内置资源。
+
+> **合规声明**：本开源仓库不包含任何内置第三方书源域名、受版权保护的文本内容或私有签名凭据。用户可自行在应用「设置 → 书源与网络」中配置兼容站点地址。
+
+---
+
+## 核心特性
+
+- **零白闪冷启动与定制品牌动效**：采用透明系统启动图标配合缎面深底与定制品牌动画（约 1 秒，支持点击跳过，仅冷启动播放一次）。
+- **Apple Books 风格四栏导航**：
+  - **发现**：精选轮播、热门聚焦、最近更新与新书/完本栏目展示。
+  - **书库与榜单**：支持分类、排序、完结筛选与分页浏览；顶部功能栏在列表滑动时自动滚出以最大化阅读空间，点击底部「书库」Tab 可一键回顶。
+  - **足迹**：本地阅读进度与收藏书架管理；底部「继续阅读」浮条在冷启动进入首页后全局驻留 10 秒自动收起。
+  - **设置**：支持自定义书源域名、连通性测速、外观主题切换与本地章节缓存清理。
+- **极简纯上下滚动阅读器**：
+  - 提供「纯白 / 护眼 / 纯黑」三种阅读主题，支持字号、行距调节与系统/浅色/深色书城外观切换。
+  - 兼容动态与伪静态双路由结构，支持智能段落重排、自动去重章节标题，以及行内图片字去底着色渲染（`InkTintTransformation`）。
+  - 两段式章节加载：优先呈现首屏正文，其余分页并发抓取并持久化至 Room 本地缓存。
+
+---
+
+## 技术栈
+
+| 维度 | 选型 |
+| :--- | :--- |
+| 语言与 UI | Kotlin 2.0.21 · Jetpack Compose (BOM 2024.12.01) · Material 3 |
+| 导航与架构 | Navigation Compose 2.8.5 · Lifecycle Runtime/ViewModel Compose 2.8.7 |
+| 本地存储 | Room 2.6.1 (KSP) · DataStore Preferences 1.1.1 |
+| 网络与解析 | OkHttp 4.12.0 · Jsoup 1.18.3 · Coil Compose 2.7.0 |
+| 构建基线 | AGP 8.7.3 · Gradle 8.11.1 · JDK 17 · `compileSdk 35` / `minSdk 26` / `targetSdk 35` |
+
+---
+
+## 本地构建指南
+
+### 1. 编译 Debug 包与运行单元测试（开箱即用）
+
+无需任何签名密钥或私密配置，克隆仓库后即可直接构建：
+
+```bash
+./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
+```
+
+> **Windows 路径提示**：若项目路径包含非 ASCII 字符（例如中文目录名），建议先通过 `subst` 映射为纯英文盘符再执行 Gradle：
+> ```powershell
+> subst Q: "你的项目路径"
+> cd Q:\
+> .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --console=plain
+> subst Q: /d
+> ```
+
+### 2. 配置 Release 签名（可选）
+
+正式发布包读取仓库根目录被 `.gitignore` 忽略的 `keystore.properties`（或环境变量），仓库内不含任何密钥文件：
+
+1. 复制模板文件：
+   ```bash
+   cp keystore.properties.example keystore.properties
+   ```
+2. 填入你的密钥库路径、别名与口令（或通过环境变量 `QINGYUE_STORE_FILE`、`QINGYUE_STORE_PWD`、`QINGYUE_KEY_ALIAS`、`QINGYUE_KEY_PWD` 传入）。
+3. 执行构建：
+   ```bash
+   ./gradlew :app:assembleRelease --console=plain
+   ```
+
+### 3. 书源配置说明
+
+- **默认开源构建**：源码不内置任何第三方站点域名，安装后前往应用内「设置 → 书源与网络 → 当前站点域名」填写兼容域名即可使用。
+- **编译期预置（可选）**：如需为个人构建预填默认地址，可复制 `source.properties.example` 为 `source.properties`（同样已被 `.gitignore` 忽略）。
+
+---
+
+## 开源协议与第三方致谢
+
+- 本项目基于 [MIT License](LICENSE) 开源。
+- 第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 更新日志详见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 免责声明
+
+QingYueAMOREAD 仅作为本地阅读器客户端与 HTML 解析工具的开源技术实现，不提供、不存储、亦不分发任何小说文本或第三方站点资源。使用本软件访问外部网络资源所产生的一切内容合规与版权责任均由使用者自行承担。

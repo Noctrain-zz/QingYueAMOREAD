@@ -1,0 +1,6 @@
+# Optional: copy this file to source.properties (ignored by Git) to prefill default book-source domains at build time.
+# Leave unset for a clean open-source build (users can configure any compatible domain in Settings -> Source & Network).
+defaultBaseUrl=https://your-source.example.com
+releasePageUrl=https://status.example.com/mirrors.html
+defaultMirrors=https://mirror-a.example.com,https://mirror-b.example.com
+deprecatedUrls=https://old-mirror.example.com

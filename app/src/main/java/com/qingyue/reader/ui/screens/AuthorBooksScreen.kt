@@ -1,0 +1,170 @@
+package com.qingyue.reader.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.qingyue.reader.data.model.PagedBooks
+import com.qingyue.reader.data.repository.BookRepository
+import com.qingyue.reader.ui.components.AppleDivider
+import com.qingyue.reader.ui.components.AppleErrorView
+import com.qingyue.reader.ui.components.AppleLoadingView
+import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.launch
+
+@Composable
+fun AuthorBooksScreen(
+    authorId: String?,
+    authorName: String,
+    repository: BookRepository,
+    onBack: () -> Unit,
+    onOpenBook: (String) -> Unit
+) {
+    val colors = LocalAppleColors.current
+    val scope = rememberCoroutineScope()
+
+    var pagedBooks by remember { mutableStateOf<PagedBooks?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun loadAuthor() {
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            runCatching { repository.getAuthorBooks(authorId, authorName) }
+                .onSuccess { pagedBooks = it }
+                .onFailure { errorMessage = it.message ?: "加载作者作品失败" }
+            isLoading = false
+        }
+    }
+
+    LaunchedEffect(authorId, authorName) {
+        loadAuthor()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.navBarGlass)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    tint = colors.accentBlue
+                )
+            }
+            Text(
+                text = pagedBooks?.title ?: if (authorName.isNotBlank()) "${authorName}作品集" else "作者作品集",
+                color = colors.primaryText,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 6.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+        }
+
+        when {
+            isLoading -> AppleLoadingView("正在检索作者全部历史作品...")
+            errorMessage != null && pagedBooks == null -> AppleErrorView(
+                errorMessage = errorMessage!!,
+                onRetry = { loadAuthor() }
+            )
+            pagedBooks?.books.isNullOrEmpty() -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "暂未收录该作者的其他历史作品",
+                        color = colors.secondaryText,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+            else -> {
+                val data = pagedBooks!!
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp)
+                ) {
+                    item {
+                        Text(
+                            text = data.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = colors.primaryText
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "共收录 ${data.books.size} 部作品",
+                            color = colors.secondaryText,
+                            fontSize = 13.sp
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+
+                    itemsIndexed(data.books, key = { _, b -> b.bookId }) { idx, book ->
+                        val shape = when {
+                            data.books.size == 1 -> RoundedCornerShape(14.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+                            idx == data.books.lastIndex -> RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
+                            else -> RoundedCornerShape(0.dp)
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = colors.card,
+                            shape = shape
+                        ) {
+                            Column {
+                                UpdateBookRow(
+                                    book = book,
+                                    onClick = { onOpenBook(book.bookId) }
+                                )
+                                if (idx < data.books.lastIndex) {
+                                    AppleDivider(indent = 16.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
