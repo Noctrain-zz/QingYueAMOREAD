@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.1] - 2026-12-07
+
+### English Summary
+
+#### Added
+- **Horizontal Chapter Swipe**: Swipe left to jump to the next chapter and swipe right to return to the previous chapter, accompanied by edge indicator pills, subtle horizontal drag feedback, and haptic confirmation.
+- **First-Time Reader Onboarding**: Added a brief animated swipe gesture guide on the user's first reading session (plays once and supports instant tap-to-skip).
+- **Optional Version Overrides**: Added `-PappVersionCode` and `-PappVersionName` build properties to separate local test builds from official release versions.
+
+#### Performance
+- **Faster Chapter Loading & Switching**: Added an in-memory chapter cache for instant switching, background prefetching for adjacent chapters with request deduplication, DNS result caching, HTTP connection pooling, and deferred catalog loading so chapter text appears first.
+
+### 中文更新摘要
+
+#### 新增功能
+- **左右滑动快速切章**：在上下滚动翻页的基础上，支持左滑进入下一章、右滑返回上一章，附带侧边跟手胶囊提示、章节标题预览与触觉反馈。
+- **首次阅读手势引导**：首次进入阅读器时展示简短的左右滑切章动画演示（仅播放一次，支持点击跳过）。
+- **构建版本双轨支持**：构建脚本支持通过可选参数覆盖版本号，便于区分本地测试构建与正式公开版本。
+
+#### 性能优化
+- **加载与切章提速**：新增章节内存热缓存实现秒切体验，支持相邻章节后台静默预加载与并发去重、DNS 缓存、HTTP 连接池复用，并推迟目录拉取以优先呈现首屏正文。
+
+---
+
 ## [1.0.0] - 2026-12-06
 
 ### English Summary
