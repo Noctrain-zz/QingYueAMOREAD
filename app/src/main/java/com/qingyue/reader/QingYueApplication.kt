@@ -10,11 +10,11 @@ import com.qingyue.reader.data.local.UserPreferencesRepository
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.remote.WebViewHtmlFetcher
 import com.qingyue.reader.data.repository.BookRepository
-import kotlinx.coroutines.runBlocking
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.Protocol
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
+import com.qingyue.reader.ui.reader.WebViewImageFetcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,6 +24,7 @@ class QingYueApplication : Application(), ImageLoaderFactory {
         private set
 
     private lateinit var siteClient: SiteClient
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val coldSplashConsumed = AtomicBoolean(false)
 
     @Volatile
@@ -39,17 +40,13 @@ class QingYueApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
-        val rawWebViewUa = runCatching { WebSettings.getDefaultUserAgent(this) }
-            .getOrNull()
-            .orEmpty()
-        val effectiveUa = SiteClient.sanitizeWebViewUserAgent(rawWebViewUa)
-        runCatching { android.util.Log.d("QingYueVerify", "Effective UA: $effectiveUa") }
-
         siteClient = SiteClient(
-            userAgent = effectiveUa,
+            userAgent = SiteClient.DEFAULT_MOBILE_UA,
             useWebViewCookies = true
         ).apply {
-            webViewHtmlFetcher = WebViewHtmlFetcher(this@QingYueApplication, effectiveUa)
+            webViewHtmlFetcher = WebViewHtmlFetcher(this@QingYueApplication) { fallbackUa ->
+                ensureUserAgentFromWebView(fallbackUa)
+            }
         }
 
         val database = AppDatabase.getInstance(this)
@@ -60,33 +57,28 @@ class QingYueApplication : Application(), ImageLoaderFactory {
             preferences = prefs,
             introIndexFile = File(filesDir, "book_intro_index.json")
         )
+
+        appScope.launch {
+            val rawWebViewUa = runCatching { WebSettings.getDefaultUserAgent(this@QingYueApplication) }
+                .getOrNull()
+                .orEmpty()
+            if (rawWebViewUa.isNotBlank()) {
+                siteClient.updateUserAgent(rawWebViewUa)
+            }
+            if (BuildConfig.DEBUG) {
+                runCatching {
+                    android.util.Log.d("QingYueVerify", "Effective UA: ${siteClient.getEffectiveUserAgent()}")
+                }
+            }
+        }
     }
 
     override fun newImageLoader(): ImageLoader {
-        val imageClient = siteClient.okHttpClient.newBuilder()
-            .addInterceptor { chain ->
-                val request = chain.request()
-                val url = request.url.toString()
-                if (request.method.equals("GET", ignoreCase = true) && siteClient.isWebViewBackedHost(url)) {
-                    val fetched = runCatching {
-                        runBlocking { siteClient.fetchBinaryViaWebView(url) }
-                    }.getOrNull()
-                    if (fetched != null) {
-                        val (contentType, bytes) = fetched
-                        return@addInterceptor Response.Builder()
-                            .request(request)
-                            .protocol(Protocol.HTTP_1_1)
-                            .code(200)
-                            .message("OK")
-                            .body(bytes.toResponseBody((contentType.ifBlank { "image/png" }).toMediaTypeOrNull()))
-                            .build()
-                    }
-                }
-                chain.proceed(request)
-            }
-            .build()
         return ImageLoader.Builder(this)
-            .okHttpClient(imageClient)
+            .okHttpClient(siteClient.okHttpClient)
+            .components {
+                add(WebViewImageFetcher.Factory(siteClient, this@QingYueApplication))
+            }
             .crossfade(true)
             .build()
     }

@@ -29,7 +29,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qingyue.reader.data.local.UserPreferences
 import com.qingyue.reader.data.model.PagedBooks
 import com.qingyue.reader.data.model.SiteSourceKind
@@ -64,8 +64,8 @@ fun AuthorBooksScreen(
 ) {
     val colors = LocalAppleColors.current
     val scope = rememberCoroutineScope()
-    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
-    val verificationVersion by repository.verificationVersion.collectAsState()
+    val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
+    val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
 
     var pagedBooks by remember { mutableStateOf<PagedBooks?>(null) }
     var isLoading by remember { mutableStateOf(true) }
@@ -84,7 +84,7 @@ fun AuthorBooksScreen(
     val authorKey = remember(resolvedKind, authorId, effectiveAuthorName) {
         BookRepository.buildAuthorKey(resolvedKind, authorId, effectiveAuthorName)
     }
-    val isFavorited by repository.observeIsAuthorFavorited(authorKey).collectAsState(initial = false)
+    val isFavorited by repository.observeIsAuthorFavorited(authorKey).collectAsStateWithLifecycle(initialValue = false)
 
     fun toggleAuthorFavorite() {
         if (!canFavorite) return

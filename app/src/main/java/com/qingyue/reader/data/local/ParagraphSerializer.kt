@@ -56,9 +56,39 @@ object ParagraphSerializer {
         .replace(TOKEN_SEP, "\\u001F")
         .replace(FIELD_SEP, "\\u001D")
 
-    private fun unescape(s: String): String = s
-        .replace("\\u001D", FIELD_SEP)
-        .replace("\\u001F", TOKEN_SEP)
-        .replace("\\u001E", PARA_SEP)
-        .replace("\\\\", "\\")
+    private fun unescape(s: String): String {
+        if (!s.contains('\\')) return s
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            if (ch == '\\' && i + 1 < s.length) {
+                when {
+                    s[i + 1] == '\\' -> {
+                        out.append('\\')
+                        i += 2
+                        continue
+                    }
+                    s.startsWith("\\u001E", i) -> {
+                        out.append(PARA_SEP)
+                        i += 6
+                        continue
+                    }
+                    s.startsWith("\\u001F", i) -> {
+                        out.append(TOKEN_SEP)
+                        i += 6
+                        continue
+                    }
+                    s.startsWith("\\u001D", i) -> {
+                        out.append(FIELD_SEP)
+                        i += 6
+                        continue
+                    }
+                }
+            }
+            out.append(ch)
+            i++
+        }
+        return out.toString()
+    }
 }

@@ -26,6 +26,7 @@ class SiteParserTest {
                   </ul></div>
                 </div>
                 <div class="mod block recommend">
+                  <div class="hd"><h4>热门推荐</h4></div>
                   <div class="bd"><ul class="list">
                     <li class="column-2">
                       <div class="left"><a href="/wap.php?action=list&id=202"><img src="/images/jipin-default.jpg"/></a></div>
@@ -34,6 +35,23 @@ class SiteParserTest {
                     <li><a href="/wap.php?action=list&id=203"><span>[都市]</span>旧梦重温</a><span>[南山]</span></li>
                     <li><a href="/wap.php?action=shuku&order=2">更多...</a></li>
                   </ul></div>
+                </div>
+                <div class="mod block">
+                  <div class="hd"><h4>新书推荐</h4></div>
+                  <div class="bd">
+                    <div class="column-list"><ul class="list">
+                      <li><a href="/wap.php?action=list&id=401"><img src="/images/jipin-default.jpg"/></a><div class="name"><a href="/wap.php?action=list&id=401">冬日短篇</a></div></li>
+                      <li><a href="/wap.php?action=list&id=502"><img src="/cover/502.jpg"/></a><div class="name"><a href="/wap.php?action=list&id=502">春水微澜</a></div></li>
+                    </ul></div>
+                    <div class="recommend"><ul class="list">
+                      <li class="column-2">
+                        <div class="left"><a href="/wap.php?action=list&id=503"><img src="/cover/503.jpg"/></a></div>
+                        <div class="right"><h4><a href="/wap.php?action=list&id=503">江畔长歌</a><span>[谢安]</span></h4><div class="summary">江南书院的旧日故事。</div></div>
+                      </li>
+                      <li><a href="/wap.php?action=list&id=504"><span>[玄幻]</span>星河问道</a><span>[陆离]</span></li>
+                      <li><a href="/book/rate_2.html">更多热门</a></li>
+                    </ul></div>
+                  </div>
                 </div>
                 <div class="mod block rank-switch p1">
                   <div class="hd tab-switch"><span class="item">点击榜</span><span class="item">推荐榜</span></div>
@@ -60,9 +78,26 @@ class SiteParserTest {
         assertEquals("风月卷", data.featuredBanners[0].title)
         assertEquals("长安夜话", data.hotFeatured?.title)
         assertEquals("墨客", data.hotFeatured?.author)
-        assertEquals(1, data.hotList.size)
-        assertEquals("旧梦重温", data.hotList[0].title)
-        assertEquals("都市", data.hotList[0].category)
+        assertEquals(2, data.hotList.size)
+        assertEquals("202", data.hotList[0].bookId)
+        assertEquals("长安夜话", data.hotList[0].title)
+        assertEquals("墨客", data.hotList[0].author)
+        assertEquals("203", data.hotList[1].bookId)
+        assertEquals("旧梦重温", data.hotList[1].title)
+        assertEquals("都市", data.hotList[1].category)
+        assertEquals(4, data.newBooks.size)
+        assertEquals("401", data.newBooks[0].bookId)
+        assertEquals("冬日短篇", data.newBooks[0].title)
+        assertEquals("林深", data.newBooks[0].author)
+        assertEquals("502", data.newBooks[1].bookId)
+        assertEquals("春水微澜", data.newBooks[1].title)
+        assertEquals("503", data.newBooks[2].bookId)
+        assertEquals("江畔长歌", data.newBooks[2].title)
+        assertEquals("谢安", data.newBooks[2].author)
+        assertEquals("504", data.newBooks[3].bookId)
+        assertEquals("星河问道", data.newBooks[3].title)
+        assertEquals("陆离", data.newBooks[3].author)
+        assertEquals("玄幻", data.newBooks[3].category)
         assertEquals(1, data.rankBoards.size)
         assertEquals(2, data.rankBoards[0].tabs.size)
         assertEquals("冬日短篇", data.recentUpdates[0].title)

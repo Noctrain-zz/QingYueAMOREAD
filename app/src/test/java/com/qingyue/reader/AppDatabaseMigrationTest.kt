@@ -1,0 +1,91 @@
+package com.qingyue.reader
+
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.qingyue.reader.data.local.AppDatabase
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.lang.reflect.Proxy
+
+class AppDatabaseMigrationTest {
+
+    private fun recordingSqliteDb(executedSql: MutableList<String>): SupportSQLiteDatabase {
+        return Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "execSQL" -> {
+                    val sql = args?.firstOrNull() as? String
+                    if (sql != null) executedSql.add(sql)
+                    Unit
+                }
+                "isOpen" -> true
+                "inTransaction" -> false
+                "isReadOnly" -> false
+                "getVersion" -> 1
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+    }
+
+    @Test
+    fun migrations1To4_executeExpectedTableAndIndexStatements() {
+        val sqlStatements = mutableListOf<String>()
+        val db = recordingSqliteDb(sqlStatements)
+
+        assertEquals(1, AppDatabase.MIGRATION_1_2.startVersion)
+        assertEquals(2, AppDatabase.MIGRATION_1_2.endVersion)
+        assertEquals(2, AppDatabase.MIGRATION_2_3.startVersion)
+        assertEquals(3, AppDatabase.MIGRATION_2_3.endVersion)
+        assertEquals(3, AppDatabase.MIGRATION_3_4.startVersion)
+        assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
+
+        AppDatabase.MIGRATION_1_2.migrate(db)
+        AppDatabase.MIGRATION_2_3.migrate(db)
+        AppDatabase.MIGRATION_3_4.migrate(db)
+
+        val joined = sqlStatements.joinToString("\n")
+        assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `favorite_authors`"))
+        assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `read_chapters`"))
+        assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `chapter_bookmarks`"))
+        assertTrue(
+            sqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_reading_history_lastReadAt`") &&
+                    it.contains("ON `reading_history` (`lastReadAt`)")
+            }
+        )
+        assertTrue(
+            sqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_chapter_cache_cachedAt`") &&
+                    it.contains("ON `chapter_cache` (`cachedAt`)")
+            }
+        )
+    }
+
+    @Test
+    fun exportedRoomSchemaV4_containsAllTablesAndExpectedIndexes() {
+        val candidates = listOf(
+            File("schemas/com.qingyue.reader.data.local.AppDatabase/4.json"),
+            File("app/schemas/com.qingyue.reader.data.local.AppDatabase/4.json")
+        )
+        val schemaFile = candidates.firstOrNull { it.isFile }
+        assertTrue("Expected exported Room schema v4 JSON to exist", schemaFile != null)
+
+        val schemaText = schemaFile!!.readText()
+        assertTrue(schemaText.contains("\"version\": 4"))
+        listOf(
+            "reading_history",
+            "bookmarks",
+            "favorite_authors",
+            "chapter_cache",
+            "read_chapters",
+            "chapter_bookmarks"
+        ).forEach { tableName ->
+            assertTrue("Missing table $tableName in schema v4", schemaText.contains("\"tableName\": \"$tableName\""))
+        }
+        assertTrue(schemaText.contains("\"name\": \"index_reading_history_lastReadAt\""))
+        assertTrue(schemaText.contains("\"name\": \"index_chapter_cache_cachedAt\""))
+    }
+}

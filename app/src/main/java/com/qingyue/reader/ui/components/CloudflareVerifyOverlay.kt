@@ -5,11 +5,13 @@ import android.util.Log
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -38,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,9 +52,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.qingyue.reader.BuildConfig
 import com.qingyue.reader.data.remote.SiteClient
+import com.qingyue.reader.data.remote.WebViewHtmlFetcher
 import com.qingyue.reader.ui.theme.LocalAppleColors
 import kotlinx.coroutines.delay
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
 
@@ -64,11 +70,17 @@ fun CloudflareVerifyOverlay(
     onDismiss: () -> Unit
 ) {
     val colors = LocalAppleColors.current
+    val targetHost = remember(targetUrl) { targetUrl.toHttpUrlOrNull()?.host.orEmpty() }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewVersion by remember { mutableIntStateOf(0) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var pageFinishTick by remember { mutableIntStateOf(0) }
     var statusText by remember { mutableStateOf("等待验证...") }
     var verifiedTriggered by remember { mutableStateOf(false) }
+
+    BackHandler {
+        onDismiss()
+    }
 
     fun completeVerification(wv: WebView?, fallbackIfStillChallenge: Boolean) {
         if (verifiedTriggered) return
@@ -94,8 +106,10 @@ fun CloudflareVerifyOverlay(
                 statusText = "等待验证..."
                 return@evaluateJavascript
             }
-            runCatching {
-                Log.d("QingYueVerify", "Verification completed at $currentUrl (htmlLen=${validHtml?.length ?: 0})")
+            if (BuildConfig.DEBUG) {
+                runCatching {
+                    Log.d("QingYueVerify", "Verification completed at $currentUrl (htmlLen=${validHtml?.length ?: 0})")
+                }
             }
             onVerified(currentUrl, validHtml)
         }
@@ -146,12 +160,9 @@ fun CloudflareVerifyOverlay(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(webViewVersion) {
         onDispose {
-            webViewRef?.apply {
-                stopLoading()
-                destroy()
-            }
+            disposeVerifyWebView(webViewRef)
             webViewRef = null
         }
     }
@@ -197,7 +208,15 @@ fun CloudflareVerifyOverlay(
                     )
                 }
                 IconButton(
-                    onClick = { webViewRef?.reload() }
+                    onClick = {
+                        val wv = webViewRef
+                        if (wv != null) {
+                            wv.reload()
+                        } else {
+                            statusText = "正在重新加载验证页..."
+                            webViewVersion++
+                        }
+                    }
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -233,72 +252,110 @@ fun CloudflareVerifyOverlay(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                loadsImagesAutomatically = true
-                                javaScriptCanOpenWindowsAutomatically = true
-                                setSupportMultipleWindows(false)
-                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                useWideViewPort = true
-                                loadWithOverviewMode = true
-                                cacheMode = WebSettings.LOAD_DEFAULT
-                            }
-                            val targetWebView = this
-                            CookieManager.getInstance().apply {
-                                setAcceptCookie(true)
-                                setAcceptThirdPartyCookies(targetWebView, true)
-                            }
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                    loadProgress = newProgress
+                key(webViewVersion) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    loadsImagesAutomatically = true
+                                    javaScriptCanOpenWindowsAutomatically = true
+                                    setSupportMultipleWindows(false)
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = true
+                                    cacheMode = WebSettings.LOAD_DEFAULT
+                                    if (effectiveUserAgent.isNotBlank()) {
+                                        userAgentString = effectiveUserAgent
+                                    }
                                 }
+                                val targetWebView = this
+                                CookieManager.getInstance().apply {
+                                    setAcceptCookie(true)
+                                    setAcceptThirdPartyCookies(targetWebView, true)
+                                }
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        loadProgress = newProgress
+                                    }
 
-                                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                                    consoleMessage?.let { msg ->
-                                        runCatching {
-                                            Log.d(
-                                                "QingYueVerify",
-                                                "WV console [${msg.messageLevel()}]: ${msg.message()}"
-                                            )
+                                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                                        if (BuildConfig.DEBUG) {
+                                            consoleMessage?.let { msg ->
+                                                runCatching {
+                                                    Log.d(
+                                                        "QingYueVerify",
+                                                        "WV console [${msg.messageLevel()}]: ${msg.message()}"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        return super.onConsoleMessage(consoleMessage)
+                                    }
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val nextUrl = request?.url?.toString()
+                                        val allowed = WebViewHtmlFetcher.isAllowedNavigationUrl(nextUrl, targetHost)
+                                        if (!allowed && BuildConfig.DEBUG) {
+                                            runCatching {
+                                                Log.w("QingYueVerify", "Blocked verify redirect: $nextUrl")
+                                            }
+                                        }
+                                        return !allowed
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        if (!url.isNullOrBlank() && url != "about:blank") {
+                                            if (BuildConfig.DEBUG) {
+                                                runCatching { Log.d("QingYueVerify", "VerifyOverlay onPageFinished: $url") }
+                                            }
+                                            pageFinishTick++
                                         }
                                     }
-                                    return super.onConsoleMessage(consoleMessage)
-                                }
-                            }
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    return false
-                                }
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank() && url != "about:blank") {
-                                        runCatching { Log.d("QingYueVerify", "VerifyOverlay onPageFinished: $url") }
-                                        pageFinishTick++
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        if (BuildConfig.DEBUG) {
+                                            runCatching {
+                                                Log.w(
+                                                    "QingYueVerify",
+                                                    "VerifyOverlay render process gone (didCrash=${detail?.didCrash()})"
+                                                )
+                                            }
+                                        }
+                                        disposeVerifyWebView(view)
+                                        if (webViewRef === view || view == null) {
+                                            webViewRef = null
+                                        }
+                                        statusText = "验证组件已重置，请点右上角刷新重试"
+                                        return true
                                     }
                                 }
+                                loadUrl(targetUrl)
+                                webViewRef = this
                             }
-                            loadUrl(targetUrl)
-                            webViewRef = this
+                        },
+                        update = { view ->
+                            if (webViewRef == null) {
+                                webViewRef = view
+                            }
                         }
-                    },
-                    update = { view ->
-                        if (webViewRef == null) {
-                            webViewRef = view
-                        }
-                    }
-                )
+                    )
+                }
 
                 Surface(
                     shape = CircleShape,
@@ -323,5 +380,17 @@ fun CloudflareVerifyOverlay(
                 }
             }
         }
+    }
+}
+
+private fun disposeVerifyWebView(webView: WebView?) {
+    webView ?: return
+    runCatching {
+        webView.stopLoading()
+        webView.webChromeClient = null
+        webView.webViewClient = WebViewClient()
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.removeAllViews()
+        webView.destroy()
     }
 }

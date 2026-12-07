@@ -80,9 +80,52 @@ interface ChapterCacheDao {
     @Query("SELECT COUNT(*) FROM chapter_cache")
     fun observeCount(): Flow<Int>
 
+    @Query("UPDATE chapter_cache SET cachedAt = :now WHERE cacheKey = :cacheKey")
+    suspend fun touch(cacheKey: String, now: Long)
+
+    @Query(
+        "DELETE FROM chapter_cache WHERE cacheKey NOT IN (" +
+            "SELECT cacheKey FROM chapter_cache ORDER BY cachedAt DESC LIMIT :maxCount" +
+            ")"
+    )
+    suspend fun trimToLimit(maxCount: Int = 250)
+
     @Query("DELETE FROM chapter_cache")
     suspend fun clearAll()
 
     @Query("DELETE FROM chapter_cache WHERE cacheKey NOT LIKE :prefix || '%'")
     suspend fun deleteLegacyCache(prefix: String)
+}
+
+@Dao
+interface ReadChapterDao {
+    @Query("SELECT chapterId FROM read_chapters WHERE bookId = :bookId")
+    fun observeReadChapterIds(bookId: String): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ReadChapterEntity)
+
+    @Query("DELETE FROM read_chapters WHERE bookId = :bookId")
+    suspend fun deleteForBook(bookId: String)
+
+    @Query("DELETE FROM read_chapters")
+    suspend fun clearAll()
+}
+
+@Dao
+interface ChapterBookmarkDao {
+    @Query("SELECT * FROM chapter_bookmarks WHERE bookId = :bookId ORDER BY chapterIndex ASC, addedAt DESC")
+    fun observeForBook(bookId: String): Flow<List<ChapterBookmarkEntity>>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM chapter_bookmarks WHERE bookId = :bookId AND chapterId = :chapterId)")
+    fun observeIsBookmarked(bookId: String, chapterId: String): Flow<Boolean>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM chapter_bookmarks WHERE bookId = :bookId AND chapterId = :chapterId)")
+    suspend fun isBookmarked(bookId: String, chapterId: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ChapterBookmarkEntity)
+
+    @Query("DELETE FROM chapter_bookmarks WHERE bookId = :bookId AND chapterId = :chapterId")
+    suspend fun delete(bookId: String, chapterId: String)
 }

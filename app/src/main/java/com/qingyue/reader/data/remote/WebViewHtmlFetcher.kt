@@ -5,8 +5,10 @@ import android.content.Context
 import android.net.http.SslError
 import android.util.Base64
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -14,10 +16,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.qingyue.reader.BuildConfig
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -29,6 +33,41 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+internal class WebViewNavigationGate(
+    private val maxConcurrentFetches: Int = 16
+) {
+    private val navMutex = Mutex()
+    private val fetchSemaphore = Semaphore(maxConcurrentFetches)
+
+    suspend fun <T> withConcurrentFetch(block: suspend () -> T): T {
+        navMutex.withLock {
+            fetchSemaphore.acquire()
+        }
+        return try {
+            block()
+        } finally {
+            fetchSemaphore.release()
+        }
+    }
+
+    suspend fun <T> withExclusiveNavigation(block: suspend () -> T): T {
+        return navMutex.withLock {
+            var acquired = 0
+            try {
+                while (acquired < maxConcurrentFetches) {
+                    fetchSemaphore.acquire()
+                    acquired++
+                }
+                block()
+            } finally {
+                repeat(acquired) {
+                    fetchSemaphore.release()
+                }
+            }
+        }
+    }
+}
+
 /**
  * Same-session concurrent HTML fetcher backed by Android WebView + window.fetch().
  * Used when a site is protected by Cloudflare/TLS fingerprinting and has already
@@ -36,8 +75,13 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class WebViewHtmlFetcher(
     private val context: Context,
-    private val effectiveUserAgent: String
+    private val userAgentResolver: (String?) -> String
 ) {
+
+    constructor(context: Context, effectiveUserAgent: String) : this(
+        context = context,
+        userAgentResolver = { effectiveUserAgent }
+    )
 
     private data class FetchResult(
         val status: Int,
@@ -47,8 +91,7 @@ class WebViewHtmlFetcher(
         val contentType: String = ""
     )
 
-    private val originMutex = Mutex()
-    private val fallbackMutex = Mutex()
+    private val navigationGate = WebViewNavigationGate()
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<FetchResult>>()
     private val binaryUrlsLock = Any()
     private val activeBinaryUrlCounts = HashMap<String, Int>()
@@ -120,87 +163,112 @@ class WebViewHtmlFetcher(
     suspend fun fetchHtmlGet(url: String, timeoutMs: Long = 15_000L): String =
         fetchViaJs(method = "GET", url = url, postBody = null, timeoutMs = timeoutMs)
 
-    suspend fun fetchHtmlPost(url: String, gbkEncodedBody: String, timeoutMs: Long = 15_000L): String =
-        fetchViaJs(method = "POST", url = url, postBody = gbkEncodedBody, timeoutMs = timeoutMs)
+    suspend fun fetchHtmlPost(
+        url: String,
+        encodedBody: String,
+        charset: String = "GBK",
+        timeoutMs: Long = 15_000L
+    ): String = fetchViaJs(
+        method = "POST",
+        url = url,
+        postBody = encodedBody,
+        postCharset = charset,
+        timeoutMs = timeoutMs
+    )
 
     suspend fun fetchBinaryGet(url: String, timeoutMs: Long = 10_000L): Pair<String, ByteArray> {
         val origin = extractOrigin(url) ?: throw IOException("Invalid image URL: $url")
         val startMs = System.currentTimeMillis()
-        ensureOriginReady(origin)
 
-        val reqId = "b_${reqCounter.incrementAndGet()}"
-        val deferred = CompletableDeferred<FetchResult>()
-        pendingRequests[reqId] = deferred
+        val result = withTimeout(timeoutMs) {
+            var attemptResult: FetchResult? = null
+            for (attempt in 0 until 2) {
+                ensureOriginReady(origin)
+                val maybeResult = navigationGate.withConcurrentFetch {
+                    if (!readyOrigin.equals(origin, ignoreCase = true) || webView == null) {
+                        return@withConcurrentFetch null
+                    }
+                    val reqId = "b_${reqCounter.incrementAndGet()}"
+                    val deferred = CompletableDeferred<FetchResult>()
+                    pendingRequests[reqId] = deferred
 
-        val script = """
-            (function() {
-              var reqId = ${JSONObject.quote(reqId)};
-              var url = ${JSONObject.quote(url)};
-              fetch(url, {
-                method: 'GET',
-                credentials: 'include',
-                cache: 'default',
-                redirect: 'follow'
-              }).then(function(resp) {
-                var ct = resp.headers.get('content-type') || '';
-                return resp.arrayBuffer().then(function(buf) {
-                  var bytes = new Uint8Array(buf);
-                  var chunk = 8192;
-                  var parts = [];
-                  for (var i = 0; i < bytes.length; i += chunk) {
-                    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
-                  }
-                  var b64 = btoa(parts.join(''));
-                  window.QingYueFetchBridge.onBinaryResult(reqId, resp.status, ct, b64);
-                });
-              }).catch(function(err) {
-                window.QingYueFetchBridge.onError(reqId, String(err && err.message ? err.message : err));
-              });
-            })();
-        """.trimIndent()
+                    val script = """
+                        (function() {
+                          var reqId = ${JSONObject.quote(reqId)};
+                          var url = ${JSONObject.quote(url)};
+                          fetch(url, {
+                            method: 'GET',
+                            credentials: 'include',
+                            cache: 'default',
+                            redirect: 'follow'
+                          }).then(function(resp) {
+                            var ct = resp.headers.get('content-type') || '';
+                            return resp.arrayBuffer().then(function(buf) {
+                              var bytes = new Uint8Array(buf);
+                              var chunk = 8192;
+                              var parts = [];
+                              for (var i = 0; i < bytes.length; i += chunk) {
+                                parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+                              }
+                              var b64 = btoa(parts.join(''));
+                              window.QingYueFetchBridge.onBinaryResult(reqId, resp.status, ct, b64);
+                            });
+                          }).catch(function(err) {
+                            window.QingYueFetchBridge.onError(reqId, String(err && err.message ? err.message : err));
+                          });
+                        })();
+                    """.trimIndent()
 
-        try {
-            synchronized(binaryUrlsLock) {
-                activeBinaryUrlCounts[url] = (activeBinaryUrlCounts[url] ?: 0) + 1
-            }
-            val result = withTimeout(timeoutMs) {
-                withContext(Dispatchers.Main) {
-                    val wv = ensureWebView()
-                    wv.evaluateJavascript(script, null)
+                    try {
+                        synchronized(binaryUrlsLock) {
+                            activeBinaryUrlCounts[url] = (activeBinaryUrlCounts[url] ?: 0) + 1
+                        }
+                        withContext(Dispatchers.Main) {
+                            val wv = ensureWebView()
+                            wv.evaluateJavascript(script, null)
+                        }
+                        deferred.await()
+                    } finally {
+                        pendingRequests.remove(reqId)
+                        synchronized(binaryUrlsLock) {
+                            val count = (activeBinaryUrlCounts[url] ?: 1) - 1
+                            if (count <= 0) {
+                                activeBinaryUrlCounts.remove(url)
+                            } else {
+                                activeBinaryUrlCounts[url] = count
+                            }
+                        }
+                    }
                 }
-                deferred.await()
-            }
-            val elapsed = System.currentTimeMillis() - startMs
-            if (result.error != null) {
-                throw IOException(result.error)
-            }
-            if (result.status !in 200..299) {
-                throw SiteClient.HttpStatusException(result.status)
-            }
-            val bytes = runCatching { Base64.decode(result.html, Base64.DEFAULT) }
-                .getOrElse { throw IOException("Invalid base64 image payload", it) }
-            if (bytes.isEmpty()) {
-                throw IOException("图片内容为空")
-            }
-            logPerf("WV-bin GET $url -> HTTP ${result.status} (${bytes.size}B) in ${elapsed}ms")
-            return result.contentType.ifBlank { "image/png" } to bytes
-        } finally {
-            pendingRequests.remove(reqId)
-            synchronized(binaryUrlsLock) {
-                val count = (activeBinaryUrlCounts[url] ?: 1) - 1
-                if (count <= 0) {
-                    activeBinaryUrlCounts.remove(url)
-                } else {
-                    activeBinaryUrlCounts[url] = count
+                if (maybeResult != null) {
+                    attemptResult = maybeResult
+                    break
                 }
             }
+            attemptResult ?: throw IOException("WebView origin not ready for $origin")
         }
+
+        val elapsed = System.currentTimeMillis() - startMs
+        if (result.error != null) {
+            throw IOException(result.error)
+        }
+        if (result.status !in 200..299) {
+            throw SiteClient.HttpStatusException(result.status)
+        }
+        val bytes = runCatching { Base64.decode(result.html, Base64.DEFAULT) }
+            .getOrElse { throw IOException("Invalid base64 image payload", it) }
+        if (bytes.isEmpty()) {
+            throw IOException("图片内容为空")
+        }
+        logPerf("WV-bin GET $url -> HTTP ${result.status} (${bytes.size}B) in ${elapsed}ms")
+        return result.contentType.ifBlank { "image/png" } to bytes
     }
 
     private suspend fun fetchViaJs(
         method: String,
         url: String,
         postBody: String?,
+        postCharset: String = "GBK",
         timeoutMs: Long
     ): String {
         val parsedUrl = url.toHttpUrlOrNull()
@@ -209,100 +277,125 @@ class WebViewHtmlFetcher(
             ?: return fetchSerialFallback(url = url, postBody = postBody, timeoutMs = timeoutMs)
 
         val startMs = System.currentTimeMillis()
-        val warmHtml = ensureOriginReady(origin)
-        if (method == "GET" && warmHtml != null && isOriginRootUrl(url, origin)) {
-            val elapsed = System.currentTimeMillis() - startMs
-            logPerf("WV-warm $method $url -> HTTP 200 in ${elapsed}ms (${warmHtml.length} chars)")
-            return warmHtml
-        }
-
-        val reqId = "r_${reqCounter.incrementAndGet()}"
-        val deferred = CompletableDeferred<FetchResult>()
-        pendingRequests[reqId] = deferred
-
-        val isPost = postBody != null
-        val script = """
-            (function() {
-              var reqId = ${JSONObject.quote(reqId)};
-              var url = ${JSONObject.quote(url)};
-              var isPost = $isPost;
-              var postBody = ${JSONObject.quote(postBody.orEmpty())};
-              var opts = {
-                method: isPost ? 'POST' : 'GET',
-                credentials: 'include',
-                cache: 'no-store',
-                redirect: 'follow'
-              };
-              if (isPost) {
-                opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded; charset=GBK' };
-                opts.body = postBody;
-              }
-              fetch(url, opts).then(function(resp) {
-                var ct = resp.headers.get('content-type') || '';
-                var cf = resp.headers.get('cf-mitigated') || '';
-                return resp.arrayBuffer().then(function(buf) {
-                  var bytes = new Uint8Array(buf);
-                  var headLen = Math.min(bytes.length, 2048);
-                  var head = '';
-                  for (var i = 0; i < headLen; i++) {
-                    head += String.fromCharCode(bytes[i]);
-                  }
-                  var isUtf8 = /charset\s*=\s*["']?utf-8/i.test(ct) || /charset\s*=\s*["']?utf-8/i.test(head);
-                  var html = '';
-                  try {
-                    html = new TextDecoder(isUtf8 ? 'utf-8' : 'gbk').decode(buf);
-                  } catch (e) {
-                    html = new TextDecoder('utf-8').decode(buf);
-                  }
-                  window.QingYueFetchBridge.onResult(reqId, resp.status, cf, html);
-                });
-              }).catch(function(err) {
-                window.QingYueFetchBridge.onError(reqId, String(err && err.message ? err.message : err));
-              });
-            })();
-        """.trimIndent()
-
-        try {
-            val result = withTimeout(timeoutMs) {
-                withContext(Dispatchers.Main) {
-                    val wv = ensureWebView()
-                    wv.evaluateJavascript(script, null)
+        val result = withTimeout(timeoutMs) {
+            var attemptResult: FetchResult? = null
+            for (attempt in 0 until 2) {
+                val warmHtml = ensureOriginReady(origin)
+                if (method == "GET" && warmHtml != null && isOriginRootUrl(url, origin)) {
+                    val elapsed = System.currentTimeMillis() - startMs
+                    logPerf("WV-warm $method $url -> HTTP 200 in ${elapsed}ms (${warmHtml.length} chars)")
+                    return@withTimeout FetchResult(
+                        status = 200,
+                        cfMitigated = null,
+                        html = warmHtml,
+                        error = null
+                    )
                 }
-                deferred.await()
-            }
 
-            val elapsed = System.currentTimeMillis() - startMs
-            if (result.error != null) {
-                logPerf("WV-fetch $method $url JS error after ${elapsed}ms: ${result.error}, falling back to serial load")
-                readyOrigin = null
-                return fetchSerialFallback(url = url, postBody = postBody, timeoutMs = timeoutMs)
-            }
+                val maybeResult = navigationGate.withConcurrentFetch {
+                    if (!readyOrigin.equals(origin, ignoreCase = true) || webView == null) {
+                        return@withConcurrentFetch null
+                    }
+                    val reqId = "r_${reqCounter.incrementAndGet()}"
+                    val deferred = CompletableDeferred<FetchResult>()
+                    pendingRequests[reqId] = deferred
 
-            logPerf("WV-fetch $method $url -> HTTP ${result.status} in ${elapsed}ms (${result.html.length} chars)")
+                    val isPost = postBody != null
+                    val script = """
+                        (function() {
+                          var reqId = ${JSONObject.quote(reqId)};
+                          var url = ${JSONObject.quote(url)};
+                          var isPost = $isPost;
+                          var postBody = ${JSONObject.quote(postBody.orEmpty())};
+                          var opts = {
+                            method: isPost ? 'POST' : 'GET',
+                            credentials: 'include',
+                            cache: 'no-store',
+                            redirect: 'follow'
+                          };
+                          if (isPost) {
+                            opts.headers = {
+                              'Content-Type': 'application/x-www-form-urlencoded; charset=' + ${JSONObject.quote(postCharset)}
+                            };
+                            opts.body = postBody;
+                          }
+                          fetch(url, opts).then(function(resp) {
+                            var ct = resp.headers.get('content-type') || '';
+                            var cf = resp.headers.get('cf-mitigated') || '';
+                            return resp.arrayBuffer().then(function(buf) {
+                              var bytes = new Uint8Array(buf);
+                              var headLen = Math.min(bytes.length, 2048);
+                              var head = '';
+                              for (var i = 0; i < headLen; i++) {
+                                head += String.fromCharCode(bytes[i]);
+                              }
+                              var isUtf8 = /charset\s*=\s*["']?utf-8/i.test(ct) || /charset\s*=\s*["']?utf-8/i.test(head);
+                              var html = '';
+                              try {
+                                html = new TextDecoder(isUtf8 ? 'utf-8' : 'gbk').decode(buf);
+                              } catch (e) {
+                                html = new TextDecoder('utf-8').decode(buf);
+                              }
+                              window.QingYueFetchBridge.onResult(reqId, resp.status, cf, html);
+                            });
+                          }).catch(function(err) {
+                            window.QingYueFetchBridge.onError(reqId, String(err && err.message ? err.message : err));
+                          });
+                        })();
+                    """.trimIndent()
 
-            if (SiteClient.isCloudflareChallengeHtml(result.status, result.cfMitigated, null, result.html)) {
-                readyOrigin = null
-                throw SiteClient.ChallengeRequiredException(url, host)
+                    try {
+                        withContext(Dispatchers.Main) {
+                            val wv = ensureWebView()
+                            wv.evaluateJavascript(script, null)
+                        }
+                        deferred.await()
+                    } finally {
+                        pendingRequests.remove(reqId)
+                    }
+                }
+                if (maybeResult != null) {
+                    attemptResult = maybeResult
+                    break
+                }
             }
-            if (result.status !in 200..299) {
-                throw SiteClient.HttpStatusException(result.status)
-            }
-            if (result.html.isBlank()) {
-                throw IOException("网页内容为空")
-            }
-            return result.html
-        } finally {
-            pendingRequests.remove(reqId)
+            attemptResult ?: FetchResult(
+                status = -1,
+                cfMitigated = null,
+                html = "",
+                error = "WebView origin switched during fetch"
+            )
         }
+
+        val elapsed = System.currentTimeMillis() - startMs
+        if (result.error != null) {
+            logPerf("WV-fetch $method $url JS error after ${elapsed}ms: ${result.error}, falling back to serial load")
+            readyOrigin = null
+            return fetchSerialFallback(url = url, postBody = postBody, timeoutMs = timeoutMs)
+        }
+
+        logPerf("WV-fetch $method $url -> HTTP ${result.status} in ${elapsed}ms (${result.html.length} chars)")
+
+        if (SiteClient.isCloudflareChallengeHtml(result.status, result.cfMitigated, null, result.html)) {
+            readyOrigin = null
+            throw SiteClient.ChallengeRequiredException(url, host)
+        }
+        if (result.status !in 200..299) {
+            throw SiteClient.HttpStatusException(result.status)
+        }
+        if (result.html.isBlank()) {
+            throw IOException("网页内容为空")
+        }
+        return result.html
     }
 
     private suspend fun ensureOriginReady(origin: String): String? {
         if (readyOrigin.equals(origin, ignoreCase = true) && webView != null) {
             return null
         }
-        return originMutex.withLock {
+        return navigationGate.withExclusiveNavigation {
             if (readyOrigin.equals(origin, ignoreCase = true) && webView != null) {
-                return@withLock null
+                return@withExclusiveNavigation null
             }
             val startMs = System.currentTimeMillis()
             val initTimeout = if (webView == null) 25_000L else 15_000L
@@ -318,7 +411,7 @@ class WebViewHtmlFetcher(
         url: String,
         postBody: String?,
         timeoutMs: Long
-    ): String = fallbackMutex.withLock {
+    ): String = navigationGate.withExclusiveNavigation {
         val startMs = System.currentTimeMillis()
         val html = loadPageSerialInternal(url = url, postBody = postBody, timeoutMs = timeoutMs)
         extractOrigin(url)?.let { readyOrigin = it }
@@ -376,7 +469,9 @@ class WebViewHtmlFetcher(
                     throw IOException("网页内容为空")
                 }
                 readyOrigin = null
-                runCatching { Log.d("QingYueVerify", "WebViewHtmlFetcher still saw challenge at $url") }
+                if (BuildConfig.DEBUG) {
+                    runCatching { Log.d("QingYueVerify", "WebViewHtmlFetcher still saw challenge at $url") }
+                }
                 throw SiteClient.ChallengeRequiredException(url, host)
             }
         }
@@ -388,7 +483,8 @@ class WebViewHtmlFetcher(
     ): WebViewClient {
         return object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return false
+                val targetUrl = request?.url?.toString()
+                return !isAllowedNavigationUrl(targetUrl, currentTargetHost)
             }
 
             override fun shouldInterceptRequest(
@@ -398,12 +494,8 @@ class WebViewHtmlFetcher(
                 val reqUrl = request?.url ?: return null
                 val reqHost = reqUrl.host?.lowercase().orEmpty()
                 val targetHost = currentTargetHost.lowercase()
-                val isSameOrSubHost = targetHost.isNotEmpty() && (
-                    reqHost == targetHost ||
-                        reqHost.endsWith(".$targetHost") ||
-                        targetHost.endsWith(".$reqHost")
-                    )
-                val isCloudflare = reqHost.contains("cloudflare.com")
+                val isSameOrSubHost = isSameOrSubHost(reqHost, targetHost)
+                val isCloudflare = isCloudflareHost(reqHost)
                 if (!isSameOrSubHost && !isCloudflare) {
                     return emptyWebResponse()
                 }
@@ -454,6 +546,51 @@ class WebViewHtmlFetcher(
                 handler?.cancel()
                 onFailed("SSL 证书校验失败")
             }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (BuildConfig.DEBUG) {
+                    runCatching {
+                        Log.w(
+                            "QingYueVerify",
+                            "WebViewHtmlFetcher render process gone (didCrash=${detail?.didCrash()})"
+                        )
+                    }
+                }
+                handleRenderProcessGone(view)
+                onFailed("WebView 渲染进程已重置，请重试")
+                return true
+            }
+        }
+    }
+
+    private fun handleRenderProcessGone(view: WebView?) {
+        readyOrigin = null
+        val target = view ?: webView
+        if (webView === view || view == null) {
+            webView = null
+        }
+        target?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.webViewClient = WebViewClient()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        val snapshotIds = pendingRequests.keys.toList()
+        snapshotIds.forEach { reqId ->
+            pendingRequests.remove(reqId)?.complete(
+                FetchResult(
+                    status = -1,
+                    cfMitigated = null,
+                    html = "",
+                    error = "WebView render process gone"
+                )
+            )
         }
     }
 
@@ -497,22 +634,35 @@ class WebViewHtmlFetcher(
     }
 
     private fun logPerf(msg: String) {
+        if (!BuildConfig.DEBUG) return
         runCatching { Log.d("QingYuePerf", msg) }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(): WebView {
-        webView?.let { return it }
+        webView?.let { existing ->
+            val resolvedUa = userAgentResolver(existing.settings.userAgentString)
+            if (resolvedUa.isNotBlank() && existing.settings.userAgentString != resolvedUa) {
+                existing.settings.userAgentString = resolvedUa
+            }
+            return existing
+        }
         val wv = WebView(context.applicationContext).apply {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
                 loadsImagesAutomatically = true
                 blockNetworkImage = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 cacheMode = WebSettings.LOAD_DEFAULT
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                val resolvedUa = userAgentResolver(userAgentString)
+                if (resolvedUa.isNotBlank()) {
+                    userAgentString = resolvedUa
+                }
             }
             addJavascriptInterface(FetchBridge(), "QingYueFetchBridge")
             webViewClient = createInterceptingWebViewClient()
@@ -524,5 +674,28 @@ class WebViewHtmlFetcher(
         }
         webView = wv
         return wv
+    }
+
+    companion object {
+        internal fun isCloudflareHost(host: String): Boolean {
+            val normalized = host.trim().trimEnd('.').lowercase()
+            return normalized == "cloudflare.com" || normalized.endsWith(".cloudflare.com")
+        }
+
+        internal fun isSameOrSubHost(requestHost: String, targetHost: String): Boolean {
+            val req = requestHost.trim().trimEnd('.').lowercase()
+            val target = targetHost.trim().trimEnd('.').lowercase()
+            if (req.isEmpty() || target.isEmpty()) return false
+            return req == target || req.endsWith(".$target") || target.endsWith(".$req")
+        }
+
+        internal fun isAllowedNavigationUrl(url: String?, targetHost: String): Boolean {
+            val raw = url?.trim().orEmpty()
+            if (raw.isEmpty()) return false
+            val parsed = raw.toHttpUrlOrNull() ?: return false
+            if (parsed.scheme !in setOf("http", "https")) return false
+            val reqHost = parsed.host
+            return isSameOrSubHost(reqHost, targetHost) || isCloudflareHost(reqHost)
+        }
     }
 }

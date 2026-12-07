@@ -15,6 +15,7 @@ import com.qingyue.reader.data.model.SiteSourceKind
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "qingyue_prefs")
 
@@ -27,7 +28,8 @@ data class UserPreferences(
     val lineHeightMultiplier: Float = 1.75f,
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val recentSearches: List<String> = emptyList(),
-    val hasSeenReaderSwipeGuide: Boolean = false
+    val hasSeenReaderSwipeGuide: Boolean = false,
+    val privacyBlurEnabled: Boolean = false
 ) {
     val baseUrl: String
         get() = if (activeSourceKind == SiteSourceKind.PRIMARY_BRANCH) primaryBaseUrl else backupBaseUrl
@@ -45,6 +47,7 @@ class UserPreferencesRepository(private val context: Context) {
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
         val READER_SWIPE_GUIDE_SEEN = booleanPreferencesKey("reader_swipe_guide_seen")
+        val PRIVACY_BLUR_ENABLED = booleanPreferencesKey("privacy_blur_enabled")
     }
 
     val hasSeenReaderSwipeGuideFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
@@ -83,7 +86,8 @@ class UserPreferencesRepository(private val context: Context) {
             lineHeightMultiplier = (prefs[Keys.LINE_HEIGHT] ?: 1.75f).coerceIn(1.35f, 2.3f),
             appThemeMode = AppThemeMode.fromId(prefs[Keys.APP_THEME_MODE]),
             recentSearches = decodeSearches(prefs[Keys.RECENT_SEARCHES]),
-            hasSeenReaderSwipeGuide = prefs[Keys.READER_SWIPE_GUIDE_SEEN] ?: false
+            hasSeenReaderSwipeGuide = prefs[Keys.READER_SWIPE_GUIDE_SEEN] ?: false,
+            privacyBlurEnabled = prefs[Keys.PRIVACY_BLUR_ENABLED] ?: false
         )
     }
 
@@ -178,6 +182,10 @@ class UserPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.READER_SWIPE_GUIDE_SEEN] = true }
     }
 
+    suspend fun setPrivacyBlurEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PRIVACY_BLUR_ENABLED] = enabled }
+    }
+
     private fun decodeSearches(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
         return raw.split("\u001F").filter { it.isNotBlank() }
@@ -187,12 +195,37 @@ class UserPreferencesRepository(private val context: Context) {
         fun normalizeBaseUrlOrEmpty(input: String): String {
             var cleaned = input.trim().trimEnd('/')
             if (cleaned.isEmpty()) return ""
-            if (!cleaned.startsWith("http://", ignoreCase = true) &&
+            if (!cleaned.contains("://")) {
+                val colonIdx = cleaned.indexOf(':')
+                if (colonIdx >= 0) {
+                    val hostCandidate = cleaned.substring(0, colonIdx).lowercase()
+                    val portAndRest = cleaned.substring(colonIdx + 1).substringBefore('/')
+                    val validHostPrefix = hostCandidate.contains('.') || hostCandidate == "localhost"
+                    val validPort = portAndRest.isNotEmpty() && portAndRest.all { it.isDigit() }
+                    if (!validHostPrefix || !validPort) {
+                        return ""
+                    }
+                }
+                cleaned = "https://$cleaned"
+            } else if (!cleaned.startsWith("http://", ignoreCase = true) &&
                 !cleaned.startsWith("https://", ignoreCase = true)
             ) {
-                cleaned = "https://$cleaned"
+                return ""
             }
-            return cleaned
+            val parsed = cleaned.toHttpUrlOrNull() ?: return ""
+            val scheme = parsed.scheme.lowercase()
+            if (scheme !in setOf("http", "https")) return ""
+            val host = parsed.host.lowercase()
+            if (host.isBlank() || (!host.contains('.') && host != "localhost")) return ""
+            val portPart = if ((scheme == "https" && parsed.port == 443) ||
+                (scheme == "http" && parsed.port == 80)
+            ) {
+                ""
+            } else {
+                ":${parsed.port}"
+            }
+            val pathPart = parsed.encodedPath.trimEnd('/').let { if (it == "/") "" else it }
+            return "$scheme://$host$portPart$pathPart"
         }
 
         fun normalizeBaseUrl(input: String): String {

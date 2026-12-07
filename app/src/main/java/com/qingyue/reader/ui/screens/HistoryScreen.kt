@@ -33,7 +33,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qingyue.reader.data.local.ReadingHistoryEntity
 import com.qingyue.reader.data.model.SiteSourceKind
 import com.qingyue.reader.data.remote.SiteParser
@@ -72,9 +72,9 @@ fun HistoryScreen(
 ) {
     val colors = LocalAppleColors.current
     val scope = rememberCoroutineScope()
-    val historyList by repository.observeHistory().collectAsState(initial = emptyList())
-    val bookmarks by repository.observeBookmarks().collectAsState(initial = emptyList())
-    val favoriteAuthors by repository.observeFavoriteAuthors().collectAsState(initial = emptyList())
+    val historyList by repository.observeHistory().collectAsStateWithLifecycle(initialValue = emptyList())
+    val bookmarks by repository.observeBookmarks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val favoriteAuthors by repository.observeFavoriteAuthors().collectAsStateWithLifecycle(initialValue = emptyList())
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近阅读, 1: 收藏
     var showClearDialog by remember { mutableStateOf(false) }

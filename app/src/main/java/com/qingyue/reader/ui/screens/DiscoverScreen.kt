@@ -34,7 +34,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qingyue.reader.data.model.BookSummary
 import com.qingyue.reader.data.model.HomeData
@@ -177,9 +177,9 @@ fun DiscoverScreen(
     val discoverViewModel: DiscoverViewModel = viewModel(
         factory = remember(repository) { DiscoverViewModel.factory(repository) }
     )
-    val uiState by discoverViewModel.uiState.collectAsState()
-    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = null)
-    val verificationVersion by repository.verificationVersion.collectAsState()
+    val uiState by discoverViewModel.uiState.collectAsStateWithLifecycle()
+    val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
+    val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var lastHandledScrollTopSignal by rememberSaveable { mutableIntStateOf(scrollToTopSignal) }
     var lastHandledVerifyVersion by rememberSaveable { mutableIntStateOf(verificationVersion) }
@@ -340,15 +340,13 @@ fun DiscoverScreen(
                             }
                         }
 
-                        // Featured horizontal shelf (exclude hotFeatured to avoid duplicate entry right above it)
-                        val featuredId = data.hotFeatured?.bookId
-                        val shelfBooks = (data.featuredBanners + data.newBooks + data.finishedBooks)
+                        // Featured horizontal shelf
+                        val shelfBooks = (data.featuredBanners + data.finishedBooks)
                             .distinctBy { it.bookId }
-                            .filter { it.bookId != featuredId }
-                            .take(10)
+                            .take(12)
                         if (shelfBooks.isNotEmpty()) {
                             item {
-                                SectionHeader(title = "编辑精选", subtitle = "热门与新书风向")
+                                SectionHeader(title = "编辑精选", subtitle = "站内精选推荐")
                             }
                             item {
                                 LazyRow(
@@ -396,77 +394,10 @@ fun DiscoverScreen(
                             }
                         }
 
-                        // Hot featured editorial card
-                        data.hotFeatured?.let { featured ->
-                            item {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                AppleInsetGroupedCard(
-                                    modifier = Modifier.padding(horizontal = 20.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { onOpenBook(featured.bookId) }
-                                            .padding(16.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AppleBookCover(
-                                            bookId = featured.bookId,
-                                            title = featured.title,
-                                            author = featured.author,
-                                            coverUrl = featured.coverUrl,
-                                            modifier = Modifier
-                                                .width(74.dp)
-                                                .height(102.dp),
-                                            cornerRadius = 8.dp
-                                        )
-                                        Spacer(modifier = Modifier.width(14.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "今日焦点",
-                                                color = colors.accent,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                letterSpacing = 0.8.sp
-                                            )
-                                            Spacer(modifier = Modifier.height(3.dp))
-                                            Text(
-                                                text = featured.title,
-                                                color = colors.primaryText,
-                                                fontSize = 17.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            if (featured.author.isNotBlank()) {
-                                                Text(
-                                                    text = featured.author,
-                                                    color = colors.accentBlue,
-                                                    fontSize = 13.sp,
-                                                    modifier = Modifier.clickable {
-                                                        onOpenAuthor(featured.authorId, featured.author)
-                                                    }
-                                                )
-                                            }
-                                            if (featured.summary.isNotBlank()) {
-                                                Spacer(modifier = Modifier.height(6.dp))
-                                                Text(
-                                                    text = featured.summary,
-                                                    color = colors.secondaryText,
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 17.sp,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Hot recommendations list
-                        if (data.hotList.isNotEmpty()) {
+                        // Hot recommendations list (including the leading featured book)
+                        val hotBooks = (listOfNotNull(data.hotFeatured) + data.hotList)
+                            .distinctBy { it.bookId }
+                        if (hotBooks.isNotEmpty()) {
                             item {
                                 Spacer(modifier = Modifier.height(14.dp))
                                 SectionHeader(
@@ -482,22 +413,37 @@ fun DiscoverScreen(
                                 )
                             }
                             item {
-                                AppleInsetGroupedCard(
-                                    modifier = Modifier.padding(horizontal = 20.dp)
-                                ) {
-                                    data.hotList.take(8).forEachIndexed { idx, book ->
-                                        CompactBookRow(
-                                            book = book,
-                                            onClick = { onOpenBook(book.bookId) },
-                                            onAuthorClick = {
-                                                onOpenAuthor(book.authorId, book.author)
-                                            }
+                                CompactBookCard(
+                                    books = hotBooks,
+                                    onOpenBook = onOpenBook,
+                                    onOpenAuthor = onOpenAuthor
+                                )
+                            }
+                        }
+
+                        // New books recommendations list
+                        val newBooks = data.newBooks.distinctBy { it.bookId }
+                        if (newBooks.isNotEmpty()) {
+                            item {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                SectionHeader(
+                                    title = "新书推荐",
+                                    subtitle = "近期新入库作品",
+                                    actionLabel = "更多与翻页 ›",
+                                    onActionClick = {
+                                        onOpenBrowseCategory(
+                                            "",
+                                            if (resolvedKind == SiteSourceKind.PRIMARY_BRANCH) "postdate" else "3"
                                         )
-                                        if (idx < minOf(data.hotList.size, 8) - 1) {
-                                            AppleDivider(indent = 16.dp)
-                                        }
                                     }
-                                }
+                                )
+                            }
+                            item {
+                                CompactBookCard(
+                                    books = newBooks,
+                                    onOpenBook = onOpenBook,
+                                    onOpenAuthor = onOpenAuthor
+                                )
                             }
                         }
 
@@ -613,6 +559,30 @@ private fun SectionHeader(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactBookCard(
+    books: List<BookSummary>,
+    onOpenBook: (String) -> Unit,
+    onOpenAuthor: (authorId: String?, authorName: String) -> Unit
+) {
+    AppleInsetGroupedCard(
+        modifier = Modifier.padding(horizontal = 20.dp)
+    ) {
+        books.forEachIndexed { idx, book ->
+            CompactBookRow(
+                book = book,
+                onClick = { onOpenBook(book.bookId) },
+                onAuthorClick = {
+                    onOpenAuthor(book.authorId, book.author)
+                }
+            )
+            if (idx < books.lastIndex) {
+                AppleDivider(indent = 16.dp)
             }
         }
     }

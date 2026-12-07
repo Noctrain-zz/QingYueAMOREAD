@@ -2,6 +2,7 @@ package com.qingyue.reader.ui.navigation
 
 import android.app.Activity
 import android.net.Uri
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -34,7 +35,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -83,7 +84,7 @@ private object Routes {
     const val AUTHOR = "author?id={id}&name={name}"
     const val READER = "reader/{bookId}/{chapterId}?restore={restore}"
 
-    fun bookDetail(bookId: String) = "book/$bookId"
+    fun bookDetail(bookId: String) = "book/${Uri.encode(bookId)}"
     fun author(authorId: String?, authorName: String): String {
         val safeId = Uri.encode(authorId.orEmpty())
         val safeName = Uri.encode(authorName)
@@ -91,7 +92,7 @@ private object Routes {
     }
 
     fun reader(bookId: String, chapterId: String, restore: Boolean) =
-        "reader/$bookId/$chapterId?restore=$restore"
+        "reader/${Uri.encode(bookId)}/${Uri.encode(chapterId)}?restore=$restore"
 }
 
 private data class BottomTab(
@@ -112,8 +113,8 @@ fun QingYueApp(
     repository: BookRepository,
     showInitialSplash: Boolean = false
 ) {
-    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
-    val pendingChallenge by repository.pendingChallenge.collectAsState()
+    val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
+    val pendingChallenge by repository.pendingChallenge.collectAsStateWithLifecycle()
     var splashVisible by remember { mutableStateOf(showInitialSplash) }
 
     QingYueTheme(appThemeMode = prefs.appThemeMode) {
@@ -121,7 +122,7 @@ fun QingYueApp(
         val navController = rememberNavController()
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
-        val latestHistory by repository.observeLatestHistory().collectAsState(initial = null)
+        val latestHistory by repository.observeLatestHistory().collectAsStateWithLifecycle(initialValue = null)
         var browseInitialCategory by remember { mutableStateOf("") }
         var browseInitialOrder by remember { mutableStateOf("0") }
         var browseNavVersion by remember { mutableIntStateOf(0) }
@@ -154,6 +155,11 @@ fun QingYueApp(
 
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
+            if (prefs.privacyBlurEnabled) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
             val controller = WindowCompat.getInsetsController(window, view)
             if (splashVisible) {
                 controller.isAppearanceLightStatusBars = false

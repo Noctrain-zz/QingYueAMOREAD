@@ -79,6 +79,7 @@ data class BookDetail(
     val currentPage: Int,
     val totalPages: Int,
     val nextPageUrl: String?,
+    val pageUrls: Map<Int, String> = emptyMap(),
     val relatedBooks: List<BookSummary> = emptyList()
 )
 

@@ -28,14 +28,16 @@ class InkTintTransformation(
 
         val total = width * height
         val pixels = IntArray(total)
-        val working = if (input.config == Bitmap.Config.ARGB_8888 && !input.isMutable) {
-            input.copy(Bitmap.Config.ARGB_8888, true)
-        } else if (input.config != Bitmap.Config.ARGB_8888) {
-            input.copy(Bitmap.Config.ARGB_8888, true)
+        if (input.config == Bitmap.Config.ARGB_8888) {
+            input.getPixels(pixels, 0, width, 0, 0, width, height)
         } else {
-            input
+            val converted = input.copy(Bitmap.Config.ARGB_8888, false)
+            try {
+                converted.getPixels(pixels, 0, width, 0, 0, width, height)
+            } finally {
+                converted.recycle()
+            }
         }
-        working.getPixels(pixels, 0, width, 0, 0, width, height)
 
         // Sample pixels to check whether this is a monochrome glyph image or a colorful illustration
         val step = max(1, total / 300)

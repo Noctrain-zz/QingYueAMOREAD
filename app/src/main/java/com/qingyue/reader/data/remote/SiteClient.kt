@@ -1,6 +1,7 @@
 package com.qingyue.reader.data.remote
 
 import android.webkit.CookieManager
+import com.qingyue.reader.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -13,6 +14,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSource
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -23,9 +26,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class SiteClient(
-    private val userAgent: String = DEFAULT_MOBILE_UA,
+    userAgent: String = DEFAULT_MOBILE_UA,
     private val useWebViewCookies: Boolean = false
 ) {
+
+    @Volatile
+    private var effectiveUserAgent: String = sanitizeWebViewUserAgent(userAgent)
+
+    @Volatile
+    private var userAgentResolved: Boolean = sanitizeWebViewUserAgent(userAgent) != DEFAULT_MOBILE_UA
 
     private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
     private val dnsCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
@@ -132,7 +141,7 @@ class SiteClient(
             val original = chain.request()
             val origin = "${original.url.scheme}://${original.url.host}"
             val updated = original.newBuilder()
-                .header("User-Agent", userAgent)
+                .header("User-Agent", effectiveUserAgent)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .apply {
@@ -155,7 +164,24 @@ class SiteClient(
         }
         .build()
 
-    fun getEffectiveUserAgent(): String = userAgent
+    fun getEffectiveUserAgent(): String = effectiveUserAgent
+
+    fun updateUserAgent(rawUa: String) {
+        val trimmed = rawUa.trim()
+        if (trimmed.isNotBlank()) {
+            effectiveUserAgent = sanitizeWebViewUserAgent(trimmed)
+            userAgentResolved = true
+        }
+    }
+
+    fun ensureUserAgentFromWebView(rawWebViewUa: String?): String {
+        val trimmed = rawWebViewUa?.trim().orEmpty()
+        if (!userAgentResolved && trimmed.isNotBlank()) {
+            effectiveUserAgent = sanitizeWebViewUserAgent(trimmed)
+            userAgentResolved = true
+        }
+        return effectiveUserAgent
+    }
 
     fun hasClearanceCookie(baseUrl: String): Boolean {
         if (!useWebViewCookies || baseUrl.isBlank()) return false
@@ -193,15 +219,13 @@ class SiteClient(
                 val manager = CookieManager.getInstance()
                 val origin = if (baseUrl.startsWith("http", ignoreCase = true)) baseUrl else "https://$host"
                 val existing = manager.getCookie(origin).orEmpty()
+                val domainTargets = collectCookieDomainsForHost(host)
                 existing.split(";").forEach { part ->
                     val name = part.substringBefore("=").trim()
                     if (name.isNotEmpty()) {
                         manager.setCookie(origin, "$name=; Max-Age=0; Path=/")
-                        if (host.startsWith("www.")) {
-                            val rootDomain = host.removePrefix("www.")
-                            manager.setCookie(origin, "$name=; Max-Age=0; Domain=.$rootDomain; Path=/")
-                        } else if (host.contains(".")) {
-                            manager.setCookie(origin, "$name=; Max-Age=0; Domain=.$host; Path=/")
+                        domainTargets.forEach { domain ->
+                            manager.setCookie(origin, "$name=; Max-Age=0; Domain=$domain; Path=/")
                         }
                     }
                 }
@@ -315,6 +339,7 @@ class SiteClient(
     }
 
     private fun logVerify(msg: String) {
+        if (!BuildConfig.DEBUG) return
         runCatching { android.util.Log.d("QingYueVerify", msg) }
     }
 
@@ -334,21 +359,23 @@ class SiteClient(
             return@withContext getHtml(baseUrl, nextPageUrl)
         }
 
+        val cleanBase = baseUrl.trimEnd('/')
         val charsetName = if (useGbk) "GBK" else "UTF-8"
         val charset = Charset.forName(charsetName)
         val encodedKeyword = URLEncoder.encode(keyword.trim(), charsetName)
         if (page <= 1) {
+            val searchUrl = "$cleanBase/wap.php?action=search"
             val bodyString = "wd=$encodedKeyword&objectType=2"
-            val requestBody = bodyString.toByteArray(charset)
-                .toRequestBody("application/x-www-form-urlencoded; charset=$charsetName".toMediaType())
-            val request = Request.Builder()
-                .url("${baseUrl.trimEnd('/')}/wap.php?action=search")
-                .header("Referer", "${baseUrl.trimEnd('/')}/")
-                .post(requestBody)
-                .build()
-            executeForHtml(request)
+            executePostWithWebViewFallback(
+                searchUrl = searchUrl,
+                refererUrl = "$cleanBase/",
+                originUrl = null,
+                bodyString = bodyString,
+                charset = charset,
+                charsetName = charsetName
+            )
         } else {
-            val url = "${baseUrl.trimEnd('/')}/wap.php?action=search&type=top&wd=$encodedKeyword&pageno=$page"
+            val url = "$cleanBase/wap.php?action=search&type=top&wd=$encodedKeyword&pageno=$page"
             getHtml(baseUrl, url)
         }
     }
@@ -364,13 +391,32 @@ class SiteClient(
         val encodedKeyword = URLEncoder.encode(keyword.trim(), "GBK")
         val safePage = page.coerceAtLeast(1)
         val bodyString = "type=articlename&s=$encodedKeyword&page=$safePage"
-        val host = searchUrl.toHttpUrlOrNull()?.host.orEmpty()
+        executePostWithWebViewFallback(
+            searchUrl = searchUrl,
+            refererUrl = "$cleanBase/",
+            originUrl = cleanBase,
+            bodyString = bodyString,
+            charset = gbk,
+            charsetName = "GBK"
+        )
+    }
 
+    private suspend fun executePostWithWebViewFallback(
+        searchUrl: String,
+        refererUrl: String,
+        originUrl: String?,
+        bodyString: String,
+        charset: Charset,
+        charsetName: String
+    ): String {
+        val host = searchUrl.toHttpUrlOrNull()?.host.orEmpty()
         val fetcher = webViewHtmlFetcher
         if (fetcher != null && isWebViewBackedHost(searchUrl)) {
-            return@withContext try {
-                val html = fetcher.fetchHtmlPost(searchUrl, bodyString)
-                webViewFallbackHosts[host] = true
+            return try {
+                val html = fetcher.fetchHtmlPost(searchUrl, bodyString, charset = charsetName)
+                if (host.isNotBlank()) {
+                    webViewFallbackHosts[host] = true
+                }
                 html
             } catch (e: ChallengeRequiredException) {
                 webViewFallbackHosts.remove(host)
@@ -378,26 +424,30 @@ class SiteClient(
             }
         }
 
-        val requestBody = bodyString.toByteArray(gbk)
-            .toRequestBody("application/x-www-form-urlencoded; charset=GBK".toMediaType())
+        val requestBody = bodyString.toByteArray(charset)
+            .toRequestBody("application/x-www-form-urlencoded; charset=$charsetName".toMediaType())
         val request = Request.Builder()
             .url(searchUrl)
-            .header("Referer", "$cleanBase/")
-            .header("Origin", cleanBase)
+            .header("Referer", refererUrl)
+            .apply {
+                if (!originUrl.isNullOrBlank()) {
+                    header("Origin", originUrl)
+                }
+            }
             .post(requestBody)
             .build()
 
-        try {
+        return try {
             executeForHtml(request)
         } catch (e: ChallengeRequiredException) {
-            val fetcher = webViewHtmlFetcher
-            if (useWebViewCookies && fetcher != null && hasClearanceCookie(searchUrl)) {
+            val activeFetcher = webViewHtmlFetcher
+            if (useWebViewCookies && activeFetcher != null && hasClearanceCookie(searchUrl)) {
                 try {
-                    val html = fetcher.fetchHtmlPost(searchUrl, bodyString)
+                    val html = activeFetcher.fetchHtmlPost(searchUrl, bodyString, charset = charsetName)
                     if (host.isNotBlank()) {
                         webViewFallbackHosts[host] = true
                     }
-                    return@withContext html
+                    return html
                 } catch (fallbackErr: ChallengeRequiredException) {
                     webViewFallbackHosts.remove(host)
                     throw fallbackErr
@@ -419,7 +469,11 @@ class SiteClient(
     private fun executeForHtml(request: Request): String {
         okHttpClient.newCall(request).execute().use { response ->
             val body = response.body
-            val bytes = body?.bytes() ?: ByteArray(0)
+            val contentLength = body?.contentLength() ?: -1L
+            if (contentLength > MAX_HTML_RESPONSE_BYTES) {
+                throw IOException("网页响应体积过大")
+            }
+            val bytes = body?.source()?.let { readBoundedBytes(it, MAX_HTML_RESPONSE_BYTES) } ?: ByteArray(0)
             val headerCharset = body?.contentType()?.charset()
             val charset = detectCharset(bytes, headerCharset)
             val html = if (bytes.isNotEmpty()) String(bytes, charset) else ""
@@ -464,11 +518,47 @@ class SiteClient(
     }
 
     companion object {
+        const val MAX_HTML_RESPONSE_BYTES = 8 * 1024 * 1024
+
         const val DEFAULT_MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
+        internal fun readBoundedBytes(
+            source: BufferedSource,
+            maxBytes: Int = MAX_HTML_RESPONSE_BYTES
+        ): ByteArray {
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = source.read(buffer, 0, buffer.size)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("网页响应体积过大")
+                }
+                out.write(buffer, 0, read)
+            }
+            return out.toByteArray()
+        }
+
         fun sanitizeWebViewUserAgent(rawUa: String): String {
             return rawUa.trim().ifBlank { DEFAULT_MOBILE_UA }
+        }
+
+        internal fun collectCookieDomainsForHost(host: String): List<String> {
+            val clean = host.trim().trimEnd('.').lowercase()
+            if (clean.isEmpty() || !clean.contains('.') || clean.contains(':')) {
+                return emptyList()
+            }
+            if (clean.all { it.isDigit() || it == '.' }) {
+                return emptyList()
+            }
+            val parts = clean.split('.').filter { it.isNotEmpty() }
+            if (parts.size < 2) return emptyList()
+            return (0..(parts.size - 2)).map { idx ->
+                ".${parts.subList(idx, parts.size).joinToString(".")}"
+            }
         }
 
         fun isCloudflareChallengeHtml(

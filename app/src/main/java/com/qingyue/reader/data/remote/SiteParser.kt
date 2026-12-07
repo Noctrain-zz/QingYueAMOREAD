@@ -131,23 +131,39 @@ object SiteParser {
 
         var hotFeatured: BookSummary? = null
         val hotList = mutableListOf<BookSummary>()
-        doc.selectFirst(".mod.block.recommend")?.let { recBlock ->
-            recBlock.select(".bd ul.list > li").forEach { li ->
+        val recommendBlocks = doc.select(".mod.block.recommend")
+        val hotBlock = recommendBlocks.firstOrNull { block ->
+            block.selectFirst(".hd")?.text().orEmpty().contains("热门")
+        } ?: recommendBlocks.firstOrNull { block ->
+            val hd = block.selectFirst(".hd")?.text().orEmpty()
+            !hd.contains("新书") && !hd.contains("完本")
+        } ?: recommendBlocks.firstOrNull()
+
+        hotBlock?.let { recBlock ->
+            val hotItems = recBlock.select(".bd ul.list > li").ifEmpty { recBlock.select(".bd ul > li") }
+            hotItems.forEach { li ->
                 if (li.hasClass("column-2")) {
-                    val link = li.selectFirst(".right h4 a") ?: return@forEach
+                    val link = li.selectFirst(".right h4 a") ?: li.selectFirst("a[href]") ?: return@forEach
                     val bookId = extractBookId(link.attr("href")) ?: return@forEach
-                    val cover = li.selectFirst(".left a img")?.attr("src")?.let { resolveAssetUrl(baseUrl, it) }
+                    val title = link.text().trim()
+                    if (title.isBlank()) return@forEach
+                    val cover = (li.selectFirst(".left a img") ?: li.selectFirst(".left img"))
+                        ?.attr("src")?.takeIf { it.isNotBlank() }?.let { resolveAssetUrl(baseUrl, it) }
                     val authorRaw = li.selectFirst(".right h4 span")?.text()?.trim().orEmpty()
                     val summary = li.selectFirst(".right .summary")?.text()?.trim().orEmpty()
-                    hotFeatured = BookSummary(
+                    val featuredItem = BookSummary(
                         bookId = bookId,
-                        title = link.text().trim(),
+                        title = title,
                         author = cleanAuthor(authorRaw),
                         coverUrl = cover,
                         summary = summary
                     )
+                    if (hotFeatured == null) {
+                        hotFeatured = featuredItem
+                    }
+                    hotList.add(featuredItem)
                 } else {
-                    val link = li.selectFirst("a") ?: return@forEach
+                    val link = li.selectFirst("a[href]") ?: return@forEach
                     val href = link.attr("href")
                     val bookId = extractBookId(href) ?: return@forEach
                     val category = link.selectFirst("span")?.text()?.trim()?.trim('[', ']') ?: ""
@@ -172,7 +188,7 @@ object SiteParser {
         val newBooks = mutableListOf<BookSummary>()
         val finishedBooks = mutableListOf<BookSummary>()
         doc.select(".mod.block").forEach { block ->
-            val heading = block.selectFirst(".hd h4")?.text()?.trim().orEmpty()
+            val heading = block.selectFirst(".hd h4, .hd")?.text()?.trim().orEmpty()
             when {
                 heading.contains("新书") -> newBooks.addAll(parseColumnAndRecommendItems(block, baseUrl))
                 heading.contains("完本") -> finishedBooks.addAll(parseColumnAndRecommendItems(block, baseUrl))
@@ -191,7 +207,7 @@ object SiteParser {
             finishedBooks = finishedBooks.distinctBy { it.bookId },
             rankBoards = rankBoards,
             recentUpdates = recentUpdates
-        )
+        ).enrichHomeMetadata()
     }
 
     fun parseShuku(html: String, baseUrl: String, currentPage: Int): PagedBooks {
@@ -391,6 +407,7 @@ object SiteParser {
             currentPage = currentPage,
             totalPages = maxOf(pageInfo.totalPages, currentPage),
             nextPageUrl = pageInfo.nextPageUrl,
+            pageUrls = pageInfo.pageUrls,
             relatedBooks = relatedBooks
         )
     }
@@ -890,23 +907,71 @@ object SiteParser {
 
     private fun parseColumnAndRecommendItems(block: Element, baseUrl: String): List<BookSummary> {
         val list = mutableListOf<BookSummary>()
-        block.select(".bd .column-list ul.list > li").forEach { li ->
-            val link = li.selectFirst(".name a") ?: li.selectFirst("a[href]") ?: return@forEach
-            val bookId = extractBookId(link.attr("href")) ?: return@forEach
-            val cover = li.selectFirst("a img")?.attr("src")?.let { resolveAssetUrl(baseUrl, it) }
-            list.add(BookSummary(bookId = bookId, title = link.text().trim(), coverUrl = cover))
-        }
-        block.select(".bd .recommend ul.list > li, .bd > ul.list > li").forEach { li ->
+        block.select(".bd ul > li").forEach { li ->
+            if (li.hasClass("column-2")) {
+                val link = li.selectFirst(".right h4 a") ?: li.selectFirst("a[href]") ?: return@forEach
+                val bookId = extractBookId(link.attr("href")) ?: return@forEach
+                val title = link.text().trim()
+                if (title.isBlank()) return@forEach
+                val cover = (li.selectFirst(".left a img") ?: li.selectFirst(".left img"))
+                    ?.attr("src")?.takeIf { it.isNotBlank() }?.let { resolveAssetUrl(baseUrl, it) }
+                val authorRaw = li.selectFirst(".right h4 span")?.text()?.trim().orEmpty()
+                val summary = li.selectFirst(".right .summary")?.text()?.trim().orEmpty()
+                list.add(
+                    BookSummary(
+                        bookId = bookId,
+                        title = title,
+                        author = cleanAuthor(authorRaw),
+                        coverUrl = cover,
+                        summary = summary
+                    )
+                )
+                return@forEach
+            }
+
+            val nameLink = li.selectFirst(".name a")
+            if (nameLink != null) {
+                val bookId = extractBookId(nameLink.attr("href")) ?: return@forEach
+                val title = nameLink.text().trim()
+                if (title.isBlank()) return@forEach
+                val cover = (li.selectFirst("a img") ?: li.selectFirst("img"))
+                    ?.attr("src")?.takeIf { it.isNotBlank() }?.let { resolveAssetUrl(baseUrl, it) }
+                val authorRaw = li.selectFirst(".author")?.text()?.trim()
+                    ?: li.select("> span").lastOrNull()?.text()?.trim()
+                    ?: ""
+                list.add(
+                    BookSummary(
+                        bookId = bookId,
+                        title = title,
+                        author = cleanAuthor(authorRaw),
+                        coverUrl = cover
+                    )
+                )
+                return@forEach
+            }
+
             val link = li.selectFirst("a[href]") ?: return@forEach
             val bookId = extractBookId(link.attr("href")) ?: return@forEach
             val category = link.selectFirst("span")?.text()?.trim()?.trim('[', ']') ?: ""
             val title = link.ownText().trim().ifEmpty { link.text().removePrefix("[$category]").trim() }
-            val author = cleanAuthor(li.select("> span").lastOrNull()?.text()?.trim().orEmpty())
-            if (title.isNotBlank()) {
-                list.add(BookSummary(bookId = bookId, title = title, author = author, category = category))
+            if (title.isBlank()) return@forEach
+            val cover = li.selectFirst("a img")?.attr("src")?.takeIf { it.isNotBlank() }?.let {
+                resolveAssetUrl(baseUrl, it)
             }
+            val authorRaw = li.selectFirst(".author")?.text()?.trim()
+                ?: li.select("> span").lastOrNull()?.text()?.trim()
+                ?: ""
+            list.add(
+                BookSummary(
+                    bookId = bookId,
+                    title = title,
+                    author = cleanAuthor(authorRaw),
+                    category = category,
+                    coverUrl = cover
+                )
+            )
         }
-        return list
+        return list.distinctBy { it.bookId }
     }
 
     private fun parseRankBoard(block: Element): RankBoard? {
@@ -1147,4 +1212,53 @@ object SiteParser {
         val regex = Regex("(?:\\?|&)${Regex.escape(key)}=([^&#]+)")
         return regex.find(url)?.groupValues?.getOrNull(1)
     }
+}
+
+internal fun HomeData.enrichHomeMetadata(): HomeData {
+    val authorById = mutableMapOf<String, String>()
+    val categoryById = mutableMapOf<String, String>()
+
+    fun record(book: BookSummary?) {
+        if (book == null) return
+        if (book.author.isNotBlank()) {
+            authorById.putIfAbsent(book.bookId, book.author)
+        }
+        if (book.category.isNotBlank()) {
+            categoryById.putIfAbsent(book.bookId, book.category)
+        }
+    }
+
+    record(hotFeatured)
+    featuredBanners.forEach(::record)
+    hotList.forEach(::record)
+    newBooks.forEach(::record)
+    finishedBooks.forEach(::record)
+    recentUpdates.forEach(::record)
+    rankBoards.forEach { board ->
+        board.tabs.forEach { tab ->
+            tab.items.forEach { item ->
+                if (item.author.isNotBlank()) {
+                    authorById.putIfAbsent(item.bookId, item.author)
+                }
+            }
+        }
+    }
+
+    fun fill(book: BookSummary): BookSummary {
+        val resolvedAuthor = book.author.ifBlank { authorById[book.bookId].orEmpty() }
+        val resolvedCategory = book.category.ifBlank { categoryById[book.bookId].orEmpty() }
+        return if (resolvedAuthor == book.author && resolvedCategory == book.category) {
+            book
+        } else {
+            book.copy(author = resolvedAuthor, category = resolvedCategory)
+        }
+    }
+
+    return copy(
+        featuredBanners = featuredBanners.map(::fill),
+        hotFeatured = hotFeatured?.let(::fill),
+        hotList = hotList.map(::fill),
+        newBooks = newBooks.map(::fill),
+        finishedBooks = finishedBooks.map(::fill)
+    )
 }

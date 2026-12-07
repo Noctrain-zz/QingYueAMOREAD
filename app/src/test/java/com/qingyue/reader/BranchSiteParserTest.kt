@@ -59,6 +59,7 @@ class BranchSiteParserTest {
                 </div>
               </div>
               <div class="mod block recommend">
+                <div class="hd"><h4>热门推荐</h4></div>
                 <div class="bd">
                   <ul class="list">
                     <li class="column-2">
@@ -71,6 +72,36 @@ class BranchSiteParserTest {
                     <li><a href="/2/2001/"><span>[都市言情]</span>春风吹又生</a><span>[陈墨]</span></li>
                     <li><a href="/shuku/0-monthvisit-0-1.html">更多热门</a></li>
                   </ul>
+                </div>
+              </div>
+              <div class="mod block">
+                <div class="hd"><h4>新书推荐</h4><a href="/shuku/0-postdate-0-1.html">更多</a></div>
+                <div class="bd">
+                  <div class="column-list">
+                    <ul class="list">
+                      <li>
+                        <a href="/59/59208/"><img src="/images/jipin-default.jpg"></a>
+                        <p class="name"><a href="/59/59208/">云海漫笔</a></p>
+                      </li>
+                      <li>
+                        <a href="/14/14002/"><img src="/cover/14002.jpg"></a>
+                        <p class="name"><a href="/14/14002/">秋水长天</a></p>
+                      </li>
+                    </ul>
+                  </div>
+                  <div class="recommend">
+                    <ul class="list">
+                      <li class="column-2">
+                        <div class="left"><a href="/15/15003/"><img src="/cover/15003.jpg"></a></div>
+                        <div class="right">
+                          <h4><a href="/15/15003/">江南夜雨</a><span>[苏白]</span></h4>
+                          <p class="summary">烟雨江南的温和故事。</p>
+                        </div>
+                      </li>
+                      <li><a href="/16/16004/"><span>[仙侠武侠]</span>青峰剑录</a><span>[陆羽]</span></li>
+                      <li><a href="/shuku/0-postdate-0-1.html">更多新书</a></li>
+                    </ul>
+                  </div>
                 </div>
               </div>
               <div class="mod block rank-switch">
@@ -112,8 +143,26 @@ class BranchSiteParserTest {
 
         assertEquals("山海游记", home.hotFeatured?.title)
         assertEquals("b1_338", home.hotFeatured?.bookId)
-        assertEquals(1, home.hotList.size)
-        assertEquals("b1_2001", home.hotList[0].bookId)
+        assertEquals(2, home.hotList.size)
+        assertEquals("b1_338", home.hotList[0].bookId)
+        assertEquals("山海游记", home.hotList[0].title)
+        assertEquals("林青", home.hotList[0].author)
+        assertEquals("b1_2001", home.hotList[1].bookId)
+        assertEquals("春风吹又生", home.hotList[1].title)
+
+        assertEquals(4, home.newBooks.size)
+        assertEquals("b1_59208", home.newBooks[0].bookId)
+        assertEquals("云海漫笔", home.newBooks[0].title)
+        assertEquals("周明", home.newBooks[0].author) // cross-section enriched from rank/recentUpdates
+        assertEquals("b1_14002", home.newBooks[1].bookId)
+        assertEquals("", home.newBooks[1].author)
+        assertEquals("b1_15003", home.newBooks[2].bookId)
+        assertEquals("江南夜雨", home.newBooks[2].title)
+        assertEquals("苏白", home.newBooks[2].author)
+        assertEquals("b1_16004", home.newBooks[3].bookId)
+        assertEquals("青峰剑录", home.newBooks[3].title)
+        assertEquals("陆羽", home.newBooks[3].author)
+        assertEquals("仙侠武侠", home.newBooks[3].category)
 
         assertEquals(2, home.rankBoards.first().tabs.size)
         assertEquals("b1_59208", home.rankBoards.first().tabs[0].items[0].bookId)

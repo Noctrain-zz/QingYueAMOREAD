@@ -51,12 +51,12 @@ val hasReleaseSigning = resolvedReleaseStoreFile != null &&
 
 val resolvedVersionCode = providers.gradleProperty("appVersionCode")
     .map { it.trim().toInt() }
-    .orElse(21)
+    .orElse(27)
     .get()
 val resolvedVersionName = providers.gradleProperty("appVersionName")
     .map { it.trim() }
     .filter { it.isNotEmpty() }
-    .orElse("2.0.1")
+    .orElse("2.0.7")
     .get()
 
 android {
@@ -99,7 +99,8 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
             isDebuggable = false
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -126,6 +127,14 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+tasks.matching { it.name == "kspReleaseKotlin" }.configureEach {
+    mustRunAfter("kspDebugKotlin")
 }
 
 dependencies {

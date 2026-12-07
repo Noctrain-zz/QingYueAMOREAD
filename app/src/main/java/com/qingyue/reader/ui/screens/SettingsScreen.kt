@@ -34,11 +34,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -54,7 +55,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.annotation.ExperimentalCoilApi
+import coil.imageLoader
+import com.qingyue.reader.BuildConfig
 import com.qingyue.reader.data.local.UserPreferences
+import com.qingyue.reader.data.local.UserPreferencesRepository
 import com.qingyue.reader.data.model.AppThemeMode
 import com.qingyue.reader.data.model.SiteCatalog
 import com.qingyue.reader.data.model.SiteSourceKind
@@ -63,9 +69,12 @@ import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleInsetGroupedCard
 import com.qingyue.reader.ui.components.AppleSegmentedControl
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalCoilApi::class)
 @Composable
 fun SettingsScreen(
     repository: BookRepository,
@@ -78,12 +87,12 @@ fun SettingsScreen(
     val versionName = remember(context) {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "1.0.3" }
+        }.getOrNull().orEmpty().ifBlank { BuildConfig.VERSION_NAME }
     }
 
-    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
-    val cacheCount by repository.observeCacheCount().collectAsState(initial = 0)
-    val verificationVersion by repository.verificationVersion.collectAsState()
+    val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
+    val cacheCount by repository.observeCacheCount().collectAsStateWithLifecycle(initialValue = 0)
+    val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
 
     var showDomainDialog by remember { mutableStateOf(false) }
     var domainInput by remember(prefs.activeSourceKind, prefs.baseUrl) { mutableStateOf(prefs.baseUrl) }
@@ -110,6 +119,7 @@ fun SettingsScreen(
     }
 
     if (showDomainDialog) {
+        var domainError by remember(showDomainDialog) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showDomainDialog = false },
             title = { Text("配置${prefs.activeSourceKind.label}域名") },
@@ -127,13 +137,25 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(
                         value = domainInput,
-                        onValueChange = { domainInput = it },
+                        onValueChange = {
+                            domainInput = it
+                            domainError = null
+                        },
                         singleLine = true,
+                        isError = domainError != null,
                         label = { Text("域名地址") },
                         placeholder = { Text("https://your-source.example.com") },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (domainError != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = domainError.orEmpty(),
+                            color = colors.accent,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -146,10 +168,15 @@ fun SettingsScreen(
                                 showDomainDialog = false
                                 statusTip = "已清空${prefs.activeSourceKind.label}域名"
                             } else {
-                                repository.preferences.setBaseUrlFor(prefs.activeSourceKind, domainInput)
-                                connectionStatus = null
-                                showDomainDialog = false
-                                statusTip = "已更新${prefs.activeSourceKind.label}域名"
+                                val normalized = UserPreferencesRepository.normalizeBaseUrlOrEmpty(domainInput)
+                                if (normalized.isEmpty()) {
+                                    domainError = "请输入有效的 http/https 域名（如 https://your-source.example.com）"
+                                } else {
+                                    repository.preferences.setBaseUrlFor(prefs.activeSourceKind, normalized)
+                                    connectionStatus = null
+                                    showDomainDialog = false
+                                    statusTip = "已更新${prefs.activeSourceKind.label}域名"
+                                }
                             }
                         }
                     }
@@ -163,6 +190,7 @@ fun SettingsScreen(
                         TextButton(
                             onClick = {
                                 domainInput = defaultForActive
+                                domainError = null
                             }
                         ) {
                             Text("填入默认")
@@ -506,6 +534,47 @@ fun SettingsScreen(
             }
         }
 
+        // Privacy & Security section
+        item {
+            SettingsSectionLabel("隐私与安全")
+            AppleInsetGroupedCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            scope.launch {
+                                repository.preferences.setPrivacyBlurEnabled(!prefs.privacyBlurEnabled)
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("切换后台防窥", color = colors.primaryText, fontSize = 15.sp)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "禁止应用内截屏与录屏，并在切换多任务时隐藏页面预览",
+                            color = colors.secondaryText,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Switch(
+                        checked = prefs.privacyBlurEnabled,
+                        onCheckedChange = { checked ->
+                            scope.launch {
+                                repository.preferences.setPrivacyBlurEnabled(checked)
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.card,
+                            checkedTrackColor = colors.accent
+                        )
+                    )
+                }
+            }
+        }
+
         // Cache & About
         item {
             SettingsSectionLabel("缓存与关于")
@@ -516,7 +585,12 @@ fun SettingsScreen(
                         .clickable {
                             scope.launch {
                                 repository.clearChapterCache()
-                                statusTip = "已清理章节缓存"
+                                val imageLoader = context.imageLoader
+                                imageLoader.memoryCache?.clear()
+                                withContext(Dispatchers.IO) {
+                                    runCatching { imageLoader.diskCache?.clear() }
+                                }
+                                statusTip = "已清理章节与图片缓存"
                             }
                         }
                         .padding(horizontal = 16.dp, vertical = 14.dp),

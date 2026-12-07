@@ -37,7 +37,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qingyue.reader.data.model.BookSummary
 import com.qingyue.reader.data.model.SiteSourceKind
@@ -224,9 +224,9 @@ fun SearchScreen(
     val searchViewModel: SearchViewModel = viewModel(
         factory = remember(repository) { SearchViewModel.factory(repository) }
     )
-    val uiState by searchViewModel.uiState.collectAsState()
-    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = null)
-    val verificationVersion by repository.verificationVersion.collectAsState()
+    val uiState by searchViewModel.uiState.collectAsStateWithLifecycle()
+    val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
+    val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
     val recentSearches = prefs?.recentSearches.orEmpty()
 
     val focusRequester = remember { FocusRequester() }
