@@ -6,6 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.7] - 2026-12-07
+
+### English Summary
+
+#### Added
+- **Jump-Reading Catalog & True Last-Page Reversal**: Upgraded Book Details and the compact in-reader TOC sheet (`ReaderTocSheet`) to display paginated catalog segments with 30-chapter jump bands (`1-30`, `31-60`, etc.), dynamic last-page discovery, true reverse ordering (`倒序`) from the final chapter backward, one-tap localization to the active chapter, and persisted reader pagination cache across screens.
+- **Read Chapter Tracking & Chapter Bookmarks**: Added read badges (`已读`) across catalog lists, toggleable key chapter bookmarks (`标记关键章`) with a dedicated "Key Chapters" filter tab inside the TOC sheet, and database migration (`v2 -> v3`) to store both tables cleanly.
+- **Force Refresh Chapter**: Added a force-refresh chapter button in the reader top bar (plus long-press option on chapter headers) to bypass local memory/Room cache, reset multi-page cache entries, and reload fresh text and inline character images from the network.
+- **Privacy & Anti-Peep Mode**: Added a "Switch Background Anti-Peep" toggle in Settings (`FLAG_SECURE` to block screenshots and hide previews in system recents), alongside an optional cover-image hiding option for subtle browsing in public.
+
+#### Performance & Build
+- **R8 Code & Resource Shrinking**: Enabled `isMinifyEnabled = true`, `isShrinkResources = true`, and dedicated ProGuard/R8 keep rules for Release builds, trimming APK size by more than 80% while preserving full parser, Room, Compose, and WebView functionality.
+- **ViewModel Modular Refactoring**: Decoupled `BookDetailScreen`, `BrowseScreen`, and `ReaderScreen` into structured ViewModels (`BookDetailViewModel`, `BrowseViewModel`, `ReaderViewModel`), `ReaderDataSource`, and reusable UI components, expanding unit test coverage to 62 passing tests.
+
+#### Security & Reliability
+- **WebView Navigation & Process Hardening**: Enforced strict host matching for verification overlays (`WebViewNavigationGate` with read-write synchronization), handled `onRenderProcessGone` crashes gracefully, added `BackHandler` to close the verification overlay without exiting the app, disabled unnecessary `file://` / `content://` access in WebView settings, switched mixed-content handling to compatibility mode, and bounded HTTP HTML reads to 8 MB (`readBoundedBytes`).
+- **Database & Cache Integrity**: Upgraded Room to `v4` (`exportSchema = true`) with query indexes on `reading_history.lastReadAt` and `chapter_cache.cachedAt` (`MIGRATION_3_4`), ensured clearing history removes `read_chapters`, and updated cache clearing in Settings to purge both catalog memory cache and Coil image memory/disk caches.
+- **Settings URL Validation**: Validated custom source URLs with `toHttpUrlOrNull()` in real time inside the Settings dialog to reject invalid schemes or malformed hosts before saving.
+
+#### Fixed
+- **Reading History Persistence**: Fixed a Compose `rememberUpdatedState(::buildProgressSnapshot)` equality bug where Kotlin's `FunctionReferenceImpl.equals()` prevented snapshot updates from reaching the debounced saver and exit `onDispose` flush, ensuring chapter progress and history records persist reliably even on immediate chapter switches or back presses.
+- **Parent-Domain Cookie Cleanup & Fallback POST**: Multi-level parent domain cookies are cleared properly when resetting site cookies, and Backup source search POST requests automatically fall back to WebView when HTTP requests are blocked or rate-limited.
+
+### 中文更新摘要
+
+#### 新增功能
+- **目录页码化跳读与真实末页倒序**：重构书籍详情页与阅读器紧凑目录弹窗（`ReaderTocSheet`），支持按页分段跳读（如 `1-30`、`31-60`）、探测真实末页并从全书最末章开始真实「倒序」排列、一键「定位」到当前阅读章节，以及详情页与阅读器共享的目录页内存缓存。
+- **章节已读标记与关键章书签**：自动记录已阅读章节并在目录展示「已读」状态；支持点击图标将重点章节加入「关键章」书签并在目录内切换「全部目录 / 关键章」筛选视图（支持本地数据库 `v2 -> v3` 无损迁移）。
+- **章节强制刷新重新加载**：在阅读器顶部栏及章节标题长按菜单新增「强制刷新本章」，可绕过并清理本地内存/Room 分页缓存与损坏图片字缓存，直接从网络重新拉取最新正文与图片字。
+- **隐私防窥模式**：设置页新增「切换后台防窥」开关（应用内防截屏/录屏 `FLAG_SECURE` 并在系统最近任务列表中隐藏画面预览），同时支持隐藏封面开关以兼顾公共场合阅读隐私。
+
+#### 性能与架构优化
+- **Release 包 R8 代码与资源瘦身**：正式构建启用 R8 代码混淆压缩与资源裁剪（`isMinifyEnabled = true`、`isShrinkResources = true`），安装包体积缩减至约 2.4 MB 级别，同时为 Room / Jsoup / Coil / WebView JS 桥接配置完备保留规则。
+- **界面与 ViewModel 架构解耦**：将 `BookDetailScreen`、`BrowseScreen` 与 `ReaderScreen` 拆分为 `BookDetailViewModel`、`BrowseViewModel`、`ReaderViewModel` 与轻量 UI 组件，单测数量扩展至 62 个且全部通过。
+
+#### 安全与稳定性加固
+- **WebView 同源门控与异常恢复**：升级浏览器人机验证弹层与无头抓取器，加入同源白名单后缀校验与读写锁并发门控、`onRenderProcessGone` 渲染进程崩溃平滑恢复、`BackHandler` 返回键优先关闭验证浮层、禁用 WebView 不必要的本地文件/ContentProvider 访问、切换兼容混合内容模式，并限制单次 HTML 读取上限为 8 MB。
+- **数据库迁移索引与全量缓存清理**：Room 升级至 `v4` 并导出 Schema，为阅读历史时间与章节缓存时间新增索引（`MIGRATION_3_4` 无损迁移）；清空历史时同步清理已读章节表，清理缓存时同步清空目录缓存与 Coil 图片内存/磁盘缓存。
+- **设置页域名输入实时校验**：自定义书源域名弹窗在保存前通过 HTTP/HTTPS URL 解析器实时校验合法性并给出行内提示，阻止非法协议或空白地址写入。
+
+#### 问题修复
+- **阅读进度与足迹落盘修复**：修复了 `ReaderScreen` 中 `rememberUpdatedState(::buildProgressSnapshot)` 因函数引用比较未更新导致进度快照始终为空的问题，确保无论阅读防抖期间还是切章后立即按返回退出阅读器，阅读历史与章节进度均稳定落盘。
+- **Cookie 多级清理与搜索兜底**：清理站点 Cookie 时自动覆盖多级父域名；备用书源 POST 搜索受阻时支持自动回退至内置 WebView 执行同会话请求。
+
+---
+
 ## [2.0.1] - 2026-12-07
 
 ### English Summary
