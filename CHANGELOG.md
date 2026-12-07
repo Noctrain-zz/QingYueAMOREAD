@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.11] - 2026-12-07
+
+### English Summary
+
+#### Added
+- **Long-Press Multi-Select in Favorites**: Long-press any favorite author or favorite book inside History → Favorites (both root and inside folders) to enter multi-select mode with haptic feedback, circular selection checkboxes, top-bar "Select All / Clear All" and "Done" pills, system `BackHandler` exit, and a floating bottom action bar matching the Continue Reading bar style.
+- **Batch Folder Move & Batch Unfavorite**: Select multiple books and authors together to move them in one step into an existing folder, a newly created folder, or back to Default Favorites, or batch-remove selected favorites via a confirmation dialog backed by atomic Room transactions.
+
+### 中文更新摘要
+
+#### 新增功能
+- **足迹收藏长按多选**：在「足迹 → 收藏」默认页及自定义文件夹内部，长按任意「收藏作者」或「收藏书籍」即可震动进入多选模式；支持圆形勾选态、顶栏「全选 / 取消全选」与「完成」胶囊、系统返回键退出多选，以及贴合「继续阅读」视觉风格的底部悬浮批量操作栏。
+- **批量移入文件夹与批量取消收藏**：支持一次勾选多位作者与多本书籍，批量移入已有文件夹、直接新建文件夹并移入、批量放回「默认收藏」，或通过二次确认弹窗事务级批量取消收藏。
+
+---
+
 ## [2.0.10] - 2026-12-07
 
 ### English Summary
