@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.1] - 2026-12-07
+
+### English Summary
+
+#### Added
+- **Horizontal Swipe Pagination in Library**: Swipe left to load the next page and swipe right to return to the previous page across both the Category Library and paginated Rankings, complete with damped edge indicator pills and haptic feedback.
+- **Discover Updates Footer Action**: Added a full-width "View All Updates & Pages" action card at the bottom of Discover's Recent Updates feed for one-tap paging.
+- **Favorite Authors**: Added favorite toggling on Author Portfolio screens alongside a dedicated "Favorite Authors" section under History → Favorites with one-tap navigation and non-destructive local database migration (`v1 -> v2`).
+
+### 中文更新摘要
+
+#### 新增功能
+- **书库与榜单左右滑动翻页**：在「分类书库」与可翻页「排行榜」页面支持左滑下一页、右滑上一页，配备阻尼边缘指示胶囊、触觉反馈与首末页边界提示。
+- **发现页「最近更新」底部翻页入口**：在「最近更新」列表卡片底部新增「查看全部更新与翻页」通栏按钮，一键直达完整更新榜单。
+- **作者作品集收藏**：作者作品集页新增收藏开关（顶栏图标 + 头部快捷胶囊），并在「足迹 → 收藏」中新增「收藏作者」独立分组卡片与直达入口（支持本地数据库无损平滑迁移）。
+
+---
+
 ## [2.0.0] - 2026-12-07
 
 ### English Summary
