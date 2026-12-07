@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,7 +52,9 @@ import com.qingyue.reader.ui.screens.detail.BookDetailSegmentPagerBar
 import com.qingyue.reader.ui.screens.detail.BookDetailSegmentPillsRow
 import com.qingyue.reader.ui.screens.detail.BookDetailTopBar
 import com.qingyue.reader.ui.screens.detail.BookDetailViewModel
+import com.qingyue.reader.ui.screens.history.FavoritePickerBottomSheet
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.launch
 
 @Composable
 fun BookDetailScreen(
@@ -64,6 +67,7 @@ fun BookDetailScreen(
     onOpenSettings: () -> Unit
 ) {
     val colors = LocalAppleColors.current
+    val scope = rememberCoroutineScope()
     val detailViewModel: BookDetailViewModel = viewModel(
         key = bookId,
         factory = remember(repository, bookId) { BookDetailViewModel.factory(repository, bookId) }
@@ -72,7 +76,8 @@ fun BookDetailScreen(
     val listState = rememberLazyListState()
     val segmentRowState = rememberLazyListState()
 
-    val isBookmarked by repository.observeIsBookmarked(bookId).collectAsStateWithLifecycle(initialValue = false)
+    val bookmarkEntity by repository.observeBookmark(bookId).collectAsStateWithLifecycle(initialValue = null)
+    val isBookmarked = bookmarkEntity != null
     val history by repository.observeHistoryForBook(bookId).collectAsStateWithLifecycle(initialValue = null)
     val readChapterIds by repository.observeReadChapterIds(bookId).collectAsStateWithLifecycle(initialValue = emptySet())
     val chapterBookmarks by repository.observeChapterBookmarks(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
@@ -81,6 +86,7 @@ fun BookDetailScreen(
 
     var showJumpDialog by rememberSaveable { mutableStateOf(false) }
     var jumpInput by rememberSaveable { mutableStateOf("") }
+    var showFavoriteSheet by rememberSaveable { mutableStateOf(false) }
 
     val targetBaseUrl = if (SourceIds.kindOf(bookId) == SiteSourceKind.PRIMARY_BRANCH) {
         prefs.primaryBaseUrl
@@ -126,7 +132,7 @@ fun BookDetailScreen(
             hasDetail = uiState.detail != null,
             isBookmarked = isBookmarked,
             onBack = onBack,
-            onToggleBookmark = { detailViewModel.toggleBookmark() }
+            onToggleBookmark = { showFavoriteSheet = true }
         )
 
         when {
@@ -189,6 +195,34 @@ fun BookDetailScreen(
                     )
                 }
 
+                FavoritePickerBottomSheet(
+                    visible = showFavoriteSheet,
+                    repository = repository,
+                    itemTitle = book.title,
+                    itemKindLabel = "书籍",
+                    isAlreadyFavorited = isBookmarked,
+                    currentFolderId = bookmarkEntity?.folderId,
+                    onDismiss = { showFavoriteSheet = false },
+                    onConfirmSave = { targetFolderId ->
+                        scope.launch {
+                            repository.saveBookmark(
+                                bookId = book.bookId,
+                                title = book.title,
+                                author = book.author,
+                                category = book.category,
+                                coverUrl = book.coverUrl,
+                                intro = book.intro,
+                                folderId = targetFolderId
+                            )
+                        }
+                    },
+                    onRemoveFavorite = {
+                        scope.launch {
+                            repository.removeBookmark(book.bookId)
+                        }
+                    }
+                )
+
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -202,7 +236,7 @@ fun BookDetailScreen(
                             isBookmarked = isBookmarked,
                             onOpenAuthor = onOpenAuthor,
                             onStartReading = onStartReading,
-                            onToggleBookmark = { detailViewModel.toggleBookmark() }
+                            onToggleBookmark = { showFavoriteSheet = true }
                         )
                     }
 

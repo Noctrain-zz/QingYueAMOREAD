@@ -57,6 +57,7 @@ import com.qingyue.reader.ui.components.ReaderSwipeGuideOverlay
 import com.qingyue.reader.ui.components.evaluateChapterSwipe
 import com.qingyue.reader.ui.components.isHorizontalChapterGesture
 import com.qingyue.reader.ui.components.isVerticalScrollGesture
+import com.qingyue.reader.ui.screens.history.FavoritePickerBottomSheet
 import com.qingyue.reader.ui.screens.reader.ChapterSwipeEdgePill
 import com.qingyue.reader.ui.screens.reader.ReaderBottomControls
 import com.qingyue.reader.ui.screens.reader.ReaderContentList
@@ -99,13 +100,15 @@ fun ReaderScreen(
     val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
     val hasSeenSwipeGuide by repository.preferences.hasSeenReaderSwipeGuideFlow.collectAsStateWithLifecycle(initialValue = true)
     val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
-    val isBookmarked by repository.observeIsBookmarked(bookId).collectAsStateWithLifecycle(initialValue = false)
+    val bookmarkEntity by repository.observeBookmark(bookId).collectAsStateWithLifecycle(initialValue = null)
+    val isBookmarked = bookmarkEntity != null
     val readChapterIds by repository.observeReadChapterIds(bookId).collectAsStateWithLifecycle(initialValue = emptySet())
     val chapterBookmarks by repository.observeChapterBookmarks(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
     val palette = readerPaletteFor(prefs.readerTheme)
 
     var showControls by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
+    var showFavoriteSheet by remember { mutableStateOf(false) }
     var showSwipeGuide by remember { mutableStateOf(false) }
     var guideTriggeredThisSession by remember { mutableStateOf(false) }
     var swipeDragPx by remember { mutableFloatStateOf(0f) }
@@ -578,7 +581,10 @@ fun ReaderScreen(
                         readerViewModel.toggleChapterBookmark(ch.chapterId, cleanTitle, idx)
                     }
                 },
-                onToggleBookmark = { readerViewModel.toggleBookmark(activeChapter) }
+                onToggleBookmark = {
+                    showControls = false
+                    showFavoriteSheet = true
+                }
             )
         }
 
@@ -709,4 +715,34 @@ fun ReaderScreen(
             }
         )
     }
+
+    FavoritePickerBottomSheet(
+        visible = showFavoriteSheet,
+        repository = repository,
+        itemTitle = bookDisplayTitle.ifBlank { "书籍 $bookId" },
+        itemKindLabel = "书籍",
+        isAlreadyFavorited = isBookmarked,
+        currentFolderId = bookmarkEntity?.folderId,
+        onDismiss = { showFavoriteSheet = false },
+        onConfirmSave = { targetFolderId ->
+            val detail = uiState.bookDetail
+            val currentChapter = activeChapter
+            scope.launch {
+                repository.saveBookmark(
+                    bookId = bookId,
+                    title = detail?.title ?: currentChapter?.bookTitle ?: "书籍 $bookId",
+                    author = detail?.author.orEmpty(),
+                    category = detail?.category.orEmpty(),
+                    coverUrl = detail?.coverUrl,
+                    intro = detail?.intro.orEmpty(),
+                    folderId = targetFolderId
+                )
+            }
+        },
+        onRemoveFavorite = {
+            scope.launch {
+                repository.removeBookmark(bookId)
+            }
+        }
+    )
 }

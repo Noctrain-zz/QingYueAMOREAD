@@ -1,9 +1,11 @@
 package com.qingyue.reader.data.repository
 
+import androidx.room.withTransaction
 import com.qingyue.reader.data.local.AppDatabase
 import com.qingyue.reader.data.local.BookmarkEntity
 import com.qingyue.reader.data.local.ChapterBookmarkEntity
 import com.qingyue.reader.data.local.FavoriteAuthorEntity
+import com.qingyue.reader.data.local.FavoriteFolderEntity
 import com.qingyue.reader.data.local.ReadChapterEntity
 import com.qingyue.reader.data.local.ReadingHistoryEntity
 import com.qingyue.reader.data.local.UserPreferencesRepository
@@ -48,13 +50,14 @@ data class ChallengePrompt(
 
 class BookRepository(
     private val siteClient: SiteClient,
-    db: AppDatabase,
+    private val db: AppDatabase,
     val preferences: UserPreferencesRepository,
     introIndexFile: File? = null
 ) {
     private val historyDao = db.readingHistoryDao()
     private val bookmarkDao = db.bookmarkDao()
     private val favoriteAuthorDao = db.favoriteAuthorDao()
+    private val favoriteFolderDao = db.favoriteFolderDao()
     private val readChapterDao = db.readChapterDao()
     private val chapterBookmarkDao = db.chapterBookmarkDao()
     private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -945,6 +948,36 @@ class BookRepository(
         )
     }
 
+    fun observeBookmark(bookId: String): Flow<BookmarkEntity?> = bookmarkDao.observeByBookId(bookId)
+
+    suspend fun saveBookmark(
+        bookId: String,
+        title: String,
+        author: String,
+        category: String,
+        coverUrl: String?,
+        intro: String,
+        folderId: Long?
+    ) {
+        val existing = bookmarkDao.getByBookId(bookId)
+        bookmarkDao.upsert(
+            BookmarkEntity(
+                bookId = bookId,
+                title = title,
+                author = author,
+                category = category,
+                coverUrl = coverUrl,
+                intro = intro,
+                addedAt = existing?.addedAt ?: System.currentTimeMillis(),
+                folderId = folderId
+            )
+        )
+    }
+
+    suspend fun removeBookmark(bookId: String) {
+        bookmarkDao.deleteByBookId(bookId)
+    }
+
     suspend fun toggleBookmark(
         bookId: String,
         title: String,
@@ -975,8 +1008,37 @@ class BookRepository(
 
     fun observeFavoriteAuthors(): Flow<List<FavoriteAuthorEntity>> = favoriteAuthorDao.observeAll()
 
+    fun observeFavoriteAuthor(authorKey: String): Flow<FavoriteAuthorEntity?> =
+        favoriteAuthorDao.observeByKey(authorKey)
+
     fun observeIsAuthorFavorited(authorKey: String): Flow<Boolean> =
         favoriteAuthorDao.observeIsFavorited(authorKey)
+
+    suspend fun saveFavoriteAuthor(
+        sourceKind: SiteSourceKind,
+        authorId: String?,
+        authorName: String,
+        bookCount: Int,
+        folderId: Long?
+    ): Boolean {
+        val cleanId = authorId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanName = authorName.trim()
+        if (cleanId == null && cleanName.isEmpty()) return false
+        val key = buildAuthorKey(sourceKind, cleanId, cleanName)
+        val existing = favoriteAuthorDao.getByKey(key)
+        favoriteAuthorDao.upsert(
+            FavoriteAuthorEntity(
+                authorKey = key,
+                sourceKind = sourceKind.id,
+                authorId = cleanId,
+                authorName = cleanName.ifEmpty { "作者 $cleanId" },
+                bookCount = if (bookCount > 0) bookCount else (existing?.bookCount ?: 0),
+                addedAt = existing?.addedAt ?: System.currentTimeMillis(),
+                folderId = folderId
+            )
+        )
+        return true
+    }
 
     suspend fun toggleFavoriteAuthor(
         sourceKind: SiteSourceKind,
@@ -1013,6 +1075,79 @@ class BookRepository(
     }
 
     suspend fun removeFavoriteAuthor(authorKey: String) = favoriteAuthorDao.deleteByKey(authorKey)
+
+    fun observeFavoriteFolders(): Flow<List<FavoriteFolderEntity>> = favoriteFolderDao.observeAll()
+
+    suspend fun createFavoriteFolder(rawName: String): Result<Long> {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请输入文件夹名称"))
+        }
+        if (cleanName.length > 24) {
+            return Result.failure(IllegalArgumentException("文件夹名称最多 24 个字"))
+        }
+        if (favoriteFolderDao.findByNameIgnoreCase(cleanName) != null) {
+            return Result.failure(IllegalArgumentException("已存在同名文件夹"))
+        }
+        val id = favoriteFolderDao.insert(
+            FavoriteFolderEntity(
+                name = cleanName,
+                sortOrder = 0,
+                createdAt = System.currentTimeMillis()
+            )
+        )
+        return Result.success(id)
+    }
+
+    suspend fun renameFavoriteFolder(folderId: Long, rawName: String): Result<Unit> {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请输入文件夹名称"))
+        }
+        if (cleanName.length > 24) {
+            return Result.failure(IllegalArgumentException("文件夹名称最多 24 个字"))
+        }
+        val duplicate = favoriteFolderDao.findByNameIgnoreCase(cleanName)
+        if (duplicate != null && duplicate.id != folderId) {
+            return Result.failure(IllegalArgumentException("已存在同名文件夹"))
+        }
+        favoriteFolderDao.rename(folderId, cleanName)
+        return Result.success(Unit)
+    }
+
+    suspend fun deleteFavoriteFolder(folderId: Long) {
+        db.withTransaction {
+            bookmarkDao.clearFolderId(folderId)
+            favoriteAuthorDao.clearFolderId(folderId)
+            favoriteFolderDao.deleteById(folderId)
+        }
+    }
+
+    suspend fun moveBookmarkToFolder(bookId: String, folderId: Long?) {
+        bookmarkDao.updateFolderId(bookId, folderId)
+    }
+
+    suspend fun moveAuthorToFolder(authorKey: String, folderId: Long?) {
+        favoriteAuthorDao.updateFolderId(authorKey, folderId)
+    }
+
+    suspend fun assignItemsToFolder(
+        folderId: Long,
+        bookIds: Collection<String>,
+        authorKeys: Collection<String>
+    ) {
+        val cleanBooks = bookIds.filter { it.isNotBlank() }.distinct()
+        val cleanAuthors = authorKeys.filter { it.isNotBlank() }.distinct()
+        if (cleanBooks.isEmpty() && cleanAuthors.isEmpty()) return
+        db.withTransaction {
+            if (cleanBooks.isNotEmpty()) {
+                bookmarkDao.updateFolderIds(cleanBooks, folderId)
+            }
+            if (cleanAuthors.isNotEmpty()) {
+                favoriteAuthorDao.updateFolderIds(cleanAuthors, folderId)
+            }
+        }
+    }
 
     fun observeReadChapterIds(bookId: String): Flow<Set<String>> =
         readChapterDao.observeReadChapterIds(bookId).map { it.toSet() }

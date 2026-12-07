@@ -1,0 +1,144 @@
+package com.qingyue.reader
+
+import com.qingyue.reader.data.local.BookmarkEntity
+import com.qingyue.reader.data.local.FavoriteAuthorEntity
+import com.qingyue.reader.data.local.FavoriteFolderEntity
+import com.qingyue.reader.ui.screens.history.FavoriteCollectionOrganizer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class FavoriteCollectionOrganizerTest {
+
+    private fun folder(id: Long, name: String) = FavoriteFolderEntity(
+        id = id,
+        name = name,
+        sortOrder = 0,
+        createdAt = 1000L + id
+    )
+
+    private fun author(key: String, name: String, folderId: Long? = null) = FavoriteAuthorEntity(
+        authorKey = key,
+        sourceKind = "BACKUP",
+        authorId = key,
+        authorName = name,
+        bookCount = 3,
+        addedAt = 2000L,
+        folderId = folderId
+    )
+
+    private fun book(id: String, title: String, folderId: Long? = null) = BookmarkEntity(
+        bookId = id,
+        title = title,
+        author = "测试作者",
+        category = "其他",
+        coverUrl = null,
+        intro = "",
+        addedAt = 3000L,
+        folderId = folderId
+    )
+
+    @Test
+    fun organize_countsFolderItemsAndTreatsOrphanFolderIdsAsUnfiled() {
+        val folders = listOf(folder(1L, "长篇精品"), folder(2L, "常看作者"))
+        val authors = listOf(
+            author("a1", "作者甲", folderId = 1L),
+            author("a2", "作者乙", folderId = null),
+            author("a3", "作者丙", folderId = 999L) // orphan folderId
+        )
+        val books = listOf(
+            book("b1", "书籍一", folderId = 1L),
+            book("b2", "书籍二", folderId = 2L),
+            book("b3", "书籍三", folderId = null),
+            book("b4", "书籍四", folderId = 888L) // orphan folderId
+        )
+
+        val snapshot = FavoriteCollectionOrganizer.organize(folders, authors, books)
+
+        assertEquals(2, snapshot.folderSummaries.size)
+        assertEquals(1, snapshot.folderSummaries[0].authorCount)
+        assertEquals(1, snapshot.folderSummaries[0].bookCount)
+        assertEquals(2, snapshot.folderSummaries[0].totalCount)
+
+        assertEquals(0, snapshot.folderSummaries[1].authorCount)
+        assertEquals(1, snapshot.folderSummaries[1].bookCount)
+        assertEquals(1, snapshot.folderSummaries[1].totalCount)
+
+        assertEquals(listOf("a2", "a3"), snapshot.unfiledAuthors.map { it.authorKey })
+        assertEquals(listOf("b3", "b4"), snapshot.unfiledBooks.map { it.bookId })
+        assertEquals(1, snapshot.filedAuthorCount)
+        assertEquals(2, snapshot.filedBookCount)
+        assertEquals(3, snapshot.totalAuthorCount)
+        assertEquals(4, snapshot.totalBookCount)
+    }
+
+    @Test
+    fun itemsInFolder_filtersAuthorsAndBooksMatchingFolderId() {
+        val authors = listOf(
+            author("a1", "作者甲", folderId = 1L),
+            author("a2", "作者乙", folderId = 2L)
+        )
+        val books = listOf(
+            book("b1", "书籍一", folderId = 1L),
+            book("b2", "书籍二", folderId = null),
+            book("b3", "书籍三", folderId = 1L)
+        )
+
+        val result = FavoriteCollectionOrganizer.itemsInFolder(1L, authors, books)
+        assertEquals(listOf("a1"), result.authors.map { it.authorKey })
+        assertEquals(listOf("b1", "b3"), result.books.map { it.bookId })
+    }
+
+    @Test
+    fun validateFolderName_handlesBlankLengthDuplicatesAndRenameSelf() {
+        val existing = listOf("精品短篇", "MyFavorites")
+
+        assertNotNull(FavoriteCollectionOrganizer.validateFolderName("   ", existing))
+        assertNotNull(FavoriteCollectionOrganizer.validateFolderName("一二三四五六七八九十一二三四五六七八九十一二三四五", existing))
+        assertNotNull(FavoriteCollectionOrganizer.validateFolderName("myfavorites", existing))
+        assertNotNull(FavoriteCollectionOrganizer.validateFolderName(" 精品短篇 ", existing))
+
+        assertNull(FavoriteCollectionOrganizer.validateFolderName("MyFavorites", existing, ignoreName = "myfavorites"))
+        assertNull(FavoriteCollectionOrganizer.validateFolderName("连载佳作", existing))
+    }
+
+    @Test
+    fun pickerLabels_handlePublicAreaCustomFoldersAndMoveActions() {
+        val folders = listOf(folder(1L, "精品短篇"), folder(2L, "连载追更"))
+
+        assertEquals(
+            FavoriteCollectionOrganizer.DEFAULT_COLLECTION_LABEL,
+            FavoriteCollectionOrganizer.resolveFolderDisplayName(null, folders)
+        )
+        assertEquals(
+            FavoriteCollectionOrganizer.DEFAULT_COLLECTION_LABEL,
+            FavoriteCollectionOrganizer.resolveFolderDisplayName(999L, folders)
+        )
+        assertEquals(
+            "精品短篇",
+            FavoriteCollectionOrganizer.resolveFolderDisplayName(1L, folders)
+        )
+
+        assertEquals(
+            "加入默认收藏",
+            FavoriteCollectionOrganizer.buildPickerPrimaryActionLabel(false, null, null, folders)
+        )
+        assertEquals(
+            "收藏至「精品短篇」",
+            FavoriteCollectionOrganizer.buildPickerPrimaryActionLabel(false, null, 1L, folders)
+        )
+        assertEquals(
+            "完成",
+            FavoriteCollectionOrganizer.buildPickerPrimaryActionLabel(true, 1L, 1L, folders)
+        )
+        assertEquals(
+            "移至「连载追更」",
+            FavoriteCollectionOrganizer.buildPickerPrimaryActionLabel(true, 1L, 2L, folders)
+        )
+        assertEquals(
+            "移至默认收藏",
+            FavoriteCollectionOrganizer.buildPickerPrimaryActionLabel(true, 1L, null, folders)
+        )
+    }
+}

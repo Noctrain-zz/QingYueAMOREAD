@@ -24,7 +24,21 @@ data class ReadingHistoryEntity(
     val lastReadAt: Long
 )
 
-@Entity(tableName = "bookmarks")
+@Entity(
+    tableName = "favorite_folders",
+    indices = [Index(value = ["sortOrder", "createdAt"], name = "index_favorite_folders_order")]
+)
+data class FavoriteFolderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val sortOrder: Int = 0,
+    val createdAt: Long
+)
+
+@Entity(
+    tableName = "bookmarks",
+    indices = [Index(value = ["folderId"], name = "index_bookmarks_folderId")]
+)
 data class BookmarkEntity(
     @PrimaryKey val bookId: String,
     val title: String,
@@ -32,17 +46,22 @@ data class BookmarkEntity(
     val category: String,
     val coverUrl: String?,
     val intro: String,
-    val addedAt: Long
+    val addedAt: Long,
+    val folderId: Long? = null
 )
 
-@Entity(tableName = "favorite_authors")
+@Entity(
+    tableName = "favorite_authors",
+    indices = [Index(value = ["folderId"], name = "index_favorite_authors_folderId")]
+)
 data class FavoriteAuthorEntity(
     @PrimaryKey val authorKey: String,
     val sourceKind: String,
     val authorId: String?,
     val authorName: String,
     val bookCount: Int,
-    val addedAt: Long
+    val addedAt: Long,
+    val folderId: Long? = null
 )
 
 @Entity(

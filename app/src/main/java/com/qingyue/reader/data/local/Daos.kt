@@ -35,6 +35,12 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks ORDER BY addedAt DESC")
     fun observeAll(): Flow<List<BookmarkEntity>>
 
+    @Query("SELECT * FROM bookmarks WHERE bookId = :bookId LIMIT 1")
+    fun observeByBookId(bookId: String): Flow<BookmarkEntity?>
+
+    @Query("SELECT * FROM bookmarks WHERE bookId = :bookId LIMIT 1")
+    suspend fun getByBookId(bookId: String): BookmarkEntity?
+
     @Query("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE bookId = :bookId)")
     fun observeIsBookmarked(bookId: String): Flow<Boolean>
 
@@ -46,12 +52,27 @@ interface BookmarkDao {
 
     @Query("DELETE FROM bookmarks WHERE bookId = :bookId")
     suspend fun deleteByBookId(bookId: String)
+
+    @Query("UPDATE bookmarks SET folderId = :folderId WHERE bookId = :bookId")
+    suspend fun updateFolderId(bookId: String, folderId: Long?)
+
+    @Query("UPDATE bookmarks SET folderId = :folderId WHERE bookId IN (:bookIds)")
+    suspend fun updateFolderIds(bookIds: List<String>, folderId: Long?)
+
+    @Query("UPDATE bookmarks SET folderId = NULL WHERE folderId = :folderId")
+    suspend fun clearFolderId(folderId: Long)
 }
 
 @Dao
 interface FavoriteAuthorDao {
     @Query("SELECT * FROM favorite_authors ORDER BY addedAt DESC")
     fun observeAll(): Flow<List<FavoriteAuthorEntity>>
+
+    @Query("SELECT * FROM favorite_authors WHERE authorKey = :authorKey LIMIT 1")
+    fun observeByKey(authorKey: String): Flow<FavoriteAuthorEntity?>
+
+    @Query("SELECT * FROM favorite_authors WHERE authorKey = :authorKey LIMIT 1")
+    suspend fun getByKey(authorKey: String): FavoriteAuthorEntity?
 
     @Query("SELECT EXISTS(SELECT 1 FROM favorite_authors WHERE authorKey = :authorKey)")
     fun observeIsFavorited(authorKey: String): Flow<Boolean>
@@ -67,6 +88,36 @@ interface FavoriteAuthorDao {
 
     @Query("UPDATE favorite_authors SET bookCount = :bookCount WHERE authorKey = :authorKey")
     suspend fun updateBookCount(authorKey: String, bookCount: Int)
+
+    @Query("UPDATE favorite_authors SET folderId = :folderId WHERE authorKey = :authorKey")
+    suspend fun updateFolderId(authorKey: String, folderId: Long?)
+
+    @Query("UPDATE favorite_authors SET folderId = :folderId WHERE authorKey IN (:authorKeys)")
+    suspend fun updateFolderIds(authorKeys: List<String>, folderId: Long?)
+
+    @Query("UPDATE favorite_authors SET folderId = NULL WHERE folderId = :folderId")
+    suspend fun clearFolderId(folderId: Long)
+}
+
+@Dao
+interface FavoriteFolderDao {
+    @Query("SELECT * FROM favorite_folders ORDER BY sortOrder ASC, createdAt DESC")
+    fun observeAll(): Flow<List<FavoriteFolderEntity>>
+
+    @Query("SELECT * FROM favorite_folders WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): FavoriteFolderEntity?
+
+    @Query("SELECT * FROM favorite_folders WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
+    suspend fun findByNameIgnoreCase(name: String): FavoriteFolderEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(entity: FavoriteFolderEntity): Long
+
+    @Query("UPDATE favorite_folders SET name = :name WHERE id = :id")
+    suspend fun rename(id: Long, name: String)
+
+    @Query("DELETE FROM favorite_folders WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }
 
 @Dao

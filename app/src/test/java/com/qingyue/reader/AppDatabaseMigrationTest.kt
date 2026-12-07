@@ -31,7 +31,7 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun migrations1To4_executeExpectedTableAndIndexStatements() {
+    fun migrations1To5_executeExpectedTableAndIndexStatements() {
         val sqlStatements = mutableListOf<String>()
         val db = recordingSqliteDb(sqlStatements)
 
@@ -41,15 +41,21 @@ class AppDatabaseMigrationTest {
         assertEquals(3, AppDatabase.MIGRATION_2_3.endVersion)
         assertEquals(3, AppDatabase.MIGRATION_3_4.startVersion)
         assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
+        assertEquals(4, AppDatabase.MIGRATION_4_5.startVersion)
+        assertEquals(5, AppDatabase.MIGRATION_4_5.endVersion)
 
         AppDatabase.MIGRATION_1_2.migrate(db)
         AppDatabase.MIGRATION_2_3.migrate(db)
         AppDatabase.MIGRATION_3_4.migrate(db)
+        AppDatabase.MIGRATION_4_5.migrate(db)
 
         val joined = sqlStatements.joinToString("\n")
         assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `favorite_authors`"))
         assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `read_chapters`"))
         assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `chapter_bookmarks`"))
+        assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `favorite_folders`"))
+        assertTrue(joined.contains("ALTER TABLE `bookmarks` ADD COLUMN `folderId` INTEGER"))
+        assertTrue(joined.contains("ALTER TABLE `favorite_authors` ADD COLUMN `folderId` INTEGER"))
         assertTrue(
             sqlStatements.any {
                 it.contains("CREATE INDEX IF NOT EXISTS `index_reading_history_lastReadAt`") &&
@@ -62,30 +68,52 @@ class AppDatabaseMigrationTest {
                     it.contains("ON `chapter_cache` (`cachedAt`)")
             }
         )
+        assertTrue(
+            sqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_favorite_folders_order`") &&
+                    it.contains("ON `favorite_folders` (`sortOrder`, `createdAt`)")
+            }
+        )
+        assertTrue(
+            sqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_bookmarks_folderId`") &&
+                    it.contains("ON `bookmarks` (`folderId`)")
+            }
+        )
+        assertTrue(
+            sqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_favorite_authors_folderId`") &&
+                    it.contains("ON `favorite_authors` (`folderId`)")
+            }
+        )
     }
 
     @Test
-    fun exportedRoomSchemaV4_containsAllTablesAndExpectedIndexes() {
+    fun exportedRoomSchemaV5_containsAllTablesAndExpectedIndexes() {
         val candidates = listOf(
-            File("schemas/com.qingyue.reader.data.local.AppDatabase/4.json"),
-            File("app/schemas/com.qingyue.reader.data.local.AppDatabase/4.json")
+            File("schemas/com.qingyue.reader.data.local.AppDatabase/5.json"),
+            File("app/schemas/com.qingyue.reader.data.local.AppDatabase/5.json")
         )
         val schemaFile = candidates.firstOrNull { it.isFile }
-        assertTrue("Expected exported Room schema v4 JSON to exist", schemaFile != null)
+        assertTrue("Expected exported Room schema v5 JSON to exist", schemaFile != null)
 
         val schemaText = schemaFile!!.readText()
-        assertTrue(schemaText.contains("\"version\": 4"))
+        assertTrue(schemaText.contains("\"version\": 5"))
         listOf(
             "reading_history",
             "bookmarks",
             "favorite_authors",
             "chapter_cache",
             "read_chapters",
-            "chapter_bookmarks"
+            "chapter_bookmarks",
+            "favorite_folders"
         ).forEach { tableName ->
-            assertTrue("Missing table $tableName in schema v4", schemaText.contains("\"tableName\": \"$tableName\""))
+            assertTrue("Missing table $tableName in schema v5", schemaText.contains("\"tableName\": \"$tableName\""))
         }
         assertTrue(schemaText.contains("\"name\": \"index_reading_history_lastReadAt\""))
         assertTrue(schemaText.contains("\"name\": \"index_chapter_cache_cachedAt\""))
+        assertTrue(schemaText.contains("\"name\": \"index_favorite_folders_order\""))
+        assertTrue(schemaText.contains("\"name\": \"index_bookmarks_folderId\""))
+        assertTrue(schemaText.contains("\"name\": \"index_favorite_authors_folderId\""))
     }
 }

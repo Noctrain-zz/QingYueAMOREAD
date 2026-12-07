@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +52,7 @@ import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleErrorView
 import com.qingyue.reader.ui.components.AppleLoadingView
+import com.qingyue.reader.ui.screens.history.FavoritePickerBottomSheet
 import com.qingyue.reader.ui.theme.LocalAppleColors
 import kotlinx.coroutines.launch
 
@@ -84,18 +86,13 @@ fun AuthorBooksScreen(
     val authorKey = remember(resolvedKind, authorId, effectiveAuthorName) {
         BookRepository.buildAuthorKey(resolvedKind, authorId, effectiveAuthorName)
     }
-    val isFavorited by repository.observeIsAuthorFavorited(authorKey).collectAsStateWithLifecycle(initialValue = false)
+    val favoriteAuthorEntity by repository.observeFavoriteAuthor(authorKey).collectAsStateWithLifecycle(initialValue = null)
+    val isFavorited = favoriteAuthorEntity != null
+    var showFavoriteSheet by rememberSaveable { mutableStateOf(false) }
 
     fun toggleAuthorFavorite() {
         if (!canFavorite) return
-        scope.launch {
-            repository.toggleFavoriteAuthor(
-                sourceKind = resolvedKind,
-                authorId = authorId,
-                authorName = effectiveAuthorName,
-                bookCount = pagedBooks?.books?.size ?: 0
-            )
-        }
+        showFavoriteSheet = true
     }
 
     LaunchedEffect(pagedBooks, authorKey, isFavorited) {
@@ -282,4 +279,30 @@ fun AuthorBooksScreen(
             }
         }
     }
+
+    FavoritePickerBottomSheet(
+        visible = showFavoriteSheet && canFavorite,
+        repository = repository,
+        itemTitle = effectiveAuthorName.ifEmpty { "作者 $authorId" },
+        itemKindLabel = "作者",
+        isAlreadyFavorited = isFavorited,
+        currentFolderId = favoriteAuthorEntity?.folderId,
+        onDismiss = { showFavoriteSheet = false },
+        onConfirmSave = { targetFolderId ->
+            scope.launch {
+                repository.saveFavoriteAuthor(
+                    sourceKind = resolvedKind,
+                    authorId = authorId,
+                    authorName = effectiveAuthorName,
+                    bookCount = pagedBooks?.books?.size ?: 0,
+                    folderId = targetFolderId
+                )
+            }
+        },
+        onRemoveFavorite = {
+            scope.launch {
+                repository.removeFavoriteAuthor(authorKey)
+            }
+        }
+    )
 }
