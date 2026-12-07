@@ -1,5 +1,6 @@
 package com.qingyue.reader.data.remote
 
+import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -7,6 +8,7 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Dns
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,11 +22,20 @@ import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-class SiteClient {
+class SiteClient(
+    private val userAgent: String = DEFAULT_MOBILE_UA,
+    private val useWebViewCookies: Boolean = false
+) {
 
     private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
     private val dnsCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
     private val dnsCacheTtlMs = 5 * 60 * 1000L
+    private val webViewFallbackHosts = ConcurrentHashMap<String, Boolean>()
+    private val primedHtmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val primedHtmlTtlMs = 30_000L
+
+    @Volatile
+    var webViewHtmlFetcher: WebViewHtmlFetcher? = null
 
     private val ipv4FirstDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -51,10 +62,34 @@ class SiteClient {
 
     private val cookieJar = object : CookieJar {
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            val now = System.currentTimeMillis()
+            val safeCookies = cookies.filter { cookie ->
+                if (cookie.name.startsWith("cf_chl_", ignoreCase = true)) {
+                    false
+                } else if (cookie.name.equals("cf_clearance", ignoreCase = true)) {
+                    cookie.value.isNotBlank() && cookie.expiresAt > now
+                } else {
+                    true
+                }
+            }
+            if (safeCookies.isEmpty()) return
+
+            if (useWebViewCookies) {
+                runCatching {
+                    val manager = CookieManager.getInstance()
+                    val urlStr = url.toString()
+                    safeCookies.forEach { cookie ->
+                        manager.setCookie(urlStr, cookie.toString())
+                    }
+                    manager.flush()
+                }
+                return
+            }
+
             val host = url.host
             val list = cookieStore.getOrPut(host) { mutableListOf() }
             synchronized(list) {
-                cookies.forEach { newCookie ->
+                safeCookies.forEach { newCookie ->
                     list.removeAll { it.name == newCookie.name && it.path == newCookie.path }
                     list.add(newCookie)
                 }
@@ -62,6 +97,19 @@ class SiteClient {
         }
 
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            if (useWebViewCookies) {
+                val raw = runCatching {
+                    CookieManager.getInstance().getCookie(url.toString())
+                }.getOrNull().orEmpty()
+                if (raw.isBlank()) return emptyList()
+                return raw.split(";")
+                    .mapNotNull { part ->
+                        val trimmed = part.trim()
+                        if (trimmed.isEmpty()) return@mapNotNull null
+                        Cookie.parse(url, trimmed)
+                    }
+            }
+
             val now = System.currentTimeMillis()
             val list = cookieStore[url.host] ?: return emptyList()
             return synchronized(list) {
@@ -84,10 +132,7 @@ class SiteClient {
             val original = chain.request()
             val origin = "${original.url.scheme}://${original.url.host}"
             val updated = original.newBuilder()
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                )
+                .header("User-Agent", userAgent)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .apply {
@@ -98,23 +143,184 @@ class SiteClient {
                 .build()
             chain.proceed(updated)
         }
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            val isChallenge = response.code in setOf(403, 503) ||
+                response.header("Cf-Mitigated")?.contains("challenge", ignoreCase = true) == true
+            if (isChallenge) {
+                response.newBuilder().removeHeader("Set-Cookie").build()
+            } else {
+                response
+            }
+        }
         .build()
 
-    suspend fun getRawHtml(fullUrl: String): String = withContext(Dispatchers.IO) {
-        val request = Request.Builder()
-            .url(fullUrl)
-            .get()
-            .build()
-        executeForHtml(request)
+    fun getEffectiveUserAgent(): String = userAgent
+
+    fun hasClearanceCookie(baseUrl: String): Boolean {
+        if (!useWebViewCookies || baseUrl.isBlank()) return false
+        val normalized = if (baseUrl.startsWith("http", ignoreCase = true)) baseUrl else "https://$baseUrl"
+        val raw = runCatching { CookieManager.getInstance().getCookie(normalized) }.getOrNull().orEmpty()
+        if (raw.isBlank()) return false
+        return raw.split(";").any { part ->
+            val trimmed = part.trim()
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx <= 0) return@any false
+            val name = trimmed.substring(0, eqIdx).trim()
+            val value = trimmed.substring(eqIdx + 1).trim()
+            name.equals("cf_clearance", ignoreCase = true) && value.length >= 20
+        }
     }
 
-    suspend fun getHtml(baseUrl: String, pathOrUrl: String): String = withContext(Dispatchers.IO) {
-        val fullUrl = resolveUrl(baseUrl, pathOrUrl)
+    fun primeVerifiedHtml(url: String, html: String) {
+        if (html.length <= 200 || isCloudflareChallengeHtml(200, null, null, html)) return
+        val key = normalizeCacheUrl(url)
+        primedHtmlCache[key] = System.currentTimeMillis() to html
+        logVerify("Primed verified HTML for $key (${html.length} chars)")
+    }
+
+    fun clearCookiesForHost(baseUrl: String) {
+        val host = baseUrl.toHttpUrlOrNull()?.host
+            ?: baseUrl.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+        if (host.isNotBlank()) {
+            cookieStore.remove(host)
+            webViewFallbackHosts.remove(host)
+            webViewHtmlFetcher?.clearFallbackHost(host)
+            primedHtmlCache.keys.removeAll { it.contains("://$host", ignoreCase = true) }
+        }
+        if (useWebViewCookies) {
+            runCatching {
+                val manager = CookieManager.getInstance()
+                val origin = if (baseUrl.startsWith("http", ignoreCase = true)) baseUrl else "https://$host"
+                val existing = manager.getCookie(origin).orEmpty()
+                existing.split(";").forEach { part ->
+                    val name = part.substringBefore("=").trim()
+                    if (name.isNotEmpty()) {
+                        manager.setCookie(origin, "$name=; Max-Age=0; Path=/")
+                        if (host.startsWith("www.")) {
+                            val rootDomain = host.removePrefix("www.")
+                            manager.setCookie(origin, "$name=; Max-Age=0; Domain=.$rootDomain; Path=/")
+                        } else if (host.contains(".")) {
+                            manager.setCookie(origin, "$name=; Max-Age=0; Domain=.$host; Path=/")
+                        }
+                    }
+                }
+                manager.flush()
+            }
+        }
+    }
+
+    fun clearHostFallbackState(baseUrl: String) {
+        val host = baseUrl.toHttpUrlOrNull()?.host
+            ?: baseUrl.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+        if (host.isNotBlank()) {
+            webViewFallbackHosts.remove(host)
+            webViewHtmlFetcher?.clearFallbackHost(host)
+        }
+    }
+
+    fun preferWebViewForHost(url: String) {
+        if (!useWebViewCookies) return
+        val host = url.toHttpUrlOrNull()?.host
+            ?: url.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+        if (host.isNotBlank()) {
+            webViewFallbackHosts[host] = true
+            logVerify("Locked WebView session for verified host $host")
+        }
+    }
+
+    fun isWebViewBackedHost(url: String): Boolean {
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
+        return host.isNotBlank() &&
+            useWebViewCookies &&
+            webViewHtmlFetcher != null &&
+            (webViewFallbackHosts[host] == true || hasClearanceCookie(url))
+    }
+
+    suspend fun fetchBinaryViaWebView(url: String): Pair<String, ByteArray> {
+        val fetcher = webViewHtmlFetcher ?: throw IOException("WebView fetcher unavailable")
+        return fetcher.fetchBinaryGet(url)
+    }
+
+    suspend fun warmWebViewOrigin(baseUrl: String) {
+        if (!useWebViewCookies || baseUrl.isBlank()) return
+        if (hasClearanceCookie(baseUrl)) {
+            preferWebViewForHost(baseUrl)
+            webViewHtmlFetcher?.warmOrigin(baseUrl)
+        }
+    }
+
+    suspend fun getRawHtml(fullUrl: String): String = withContext(Dispatchers.IO) {
+        val cacheKey = normalizeCacheUrl(fullUrl)
+        primedHtmlCache.remove(cacheKey)?.let { (ts, cachedHtml) ->
+            if ((System.currentTimeMillis() - ts) < primedHtmlTtlMs) {
+                logVerify("Served primed HTML for $cacheKey")
+                return@withContext cachedHtml
+            }
+        }
+
+        val httpUrl = fullUrl.toHttpUrlOrNull()
+        val host = httpUrl?.host.orEmpty()
+        val fetcher = webViewHtmlFetcher
+        if (fetcher != null && isWebViewBackedHost(fullUrl)) {
+            return@withContext try {
+                val html = fetcher.fetchHtmlGet(fullUrl)
+                webViewFallbackHosts[host] = true
+                html
+            } catch (e: ChallengeRequiredException) {
+                webViewFallbackHosts.remove(host)
+                throw e
+            }
+        }
+
         val request = Request.Builder()
             .url(fullUrl)
             .get()
             .build()
-        executeForHtml(request)
+        try {
+            executeForHtml(request)
+        } catch (e: ChallengeRequiredException) {
+            val fetcher = webViewHtmlFetcher
+            if (useWebViewCookies && fetcher != null && hasClearanceCookie(fullUrl)) {
+                logVerify("OkHttp hit challenge on $host with cf_clearance present, switching to WebViewHtmlFetcher")
+                try {
+                    val html = fetcher.fetchHtmlGet(fullUrl)
+                    if (host.isNotBlank()) {
+                        webViewFallbackHosts[host] = true
+                    }
+                    return@withContext html
+                } catch (fallbackErr: ChallengeRequiredException) {
+                    logVerify("WebViewHtmlFetcher also saw challenge on $host, surfacing ChallengeRequiredException")
+                    webViewFallbackHosts.remove(host)
+                    throw fallbackErr
+                }
+            }
+            logVerify("ChallengeRequiredException on $host (hasClearance=${hasClearanceCookie(fullUrl)})")
+            throw e
+        }
+    }
+
+    private fun normalizeCacheUrl(url: String): String {
+        val parsed = url.toHttpUrlOrNull() ?: return url.trim().trimEnd('/')
+        val portPart = if ((parsed.scheme == "https" && parsed.port == 443) ||
+            (parsed.scheme == "http" && parsed.port == 80)
+        ) {
+            ""
+        } else {
+            ":${parsed.port}"
+        }
+        val path = parsed.encodedPath.ifEmpty { "/" }
+        val query = parsed.encodedQuery?.let { "?$it" }.orEmpty()
+        return "${parsed.scheme.lowercase()}://${parsed.host.lowercase()}$portPart$path$query"
+    }
+
+    private fun logVerify(msg: String) {
+        runCatching { android.util.Log.d("QingYueVerify", msg) }
+    }
+
+    suspend fun getHtml(baseUrl: String, pathOrUrl: String): String {
+        val fullUrl = resolveUrl(baseUrl, pathOrUrl)
+        return getRawHtml(fullUrl)
     }
 
     suspend fun postSearchHtml(
@@ -142,9 +348,62 @@ class SiteClient {
                 .build()
             executeForHtml(request)
         } else {
-            val gbkEncoded = URLEncoder.encode(keyword.trim(), "GBK")
-            val url = "${baseUrl.trimEnd('/')}/wap.php?action=search&type=top&wd=$gbkEncoded&pageno=$page"
+            val url = "${baseUrl.trimEnd('/')}/wap.php?action=search&type=top&wd=$encodedKeyword&pageno=$page"
             getHtml(baseUrl, url)
+        }
+    }
+
+    suspend fun postBranchSearchHtml(
+        baseUrl: String,
+        keyword: String,
+        page: Int
+    ): String = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trimEnd('/')
+        val searchUrl = "$cleanBase/s.php"
+        val gbk = Charset.forName("GBK")
+        val encodedKeyword = URLEncoder.encode(keyword.trim(), "GBK")
+        val safePage = page.coerceAtLeast(1)
+        val bodyString = "type=articlename&s=$encodedKeyword&page=$safePage"
+        val host = searchUrl.toHttpUrlOrNull()?.host.orEmpty()
+
+        val fetcher = webViewHtmlFetcher
+        if (fetcher != null && isWebViewBackedHost(searchUrl)) {
+            return@withContext try {
+                val html = fetcher.fetchHtmlPost(searchUrl, bodyString)
+                webViewFallbackHosts[host] = true
+                html
+            } catch (e: ChallengeRequiredException) {
+                webViewFallbackHosts.remove(host)
+                throw e
+            }
+        }
+
+        val requestBody = bodyString.toByteArray(gbk)
+            .toRequestBody("application/x-www-form-urlencoded; charset=GBK".toMediaType())
+        val request = Request.Builder()
+            .url(searchUrl)
+            .header("Referer", "$cleanBase/")
+            .header("Origin", cleanBase)
+            .post(requestBody)
+            .build()
+
+        try {
+            executeForHtml(request)
+        } catch (e: ChallengeRequiredException) {
+            val fetcher = webViewHtmlFetcher
+            if (useWebViewCookies && fetcher != null && hasClearanceCookie(searchUrl)) {
+                try {
+                    val html = fetcher.fetchHtmlPost(searchUrl, bodyString)
+                    if (host.isNotBlank()) {
+                        webViewFallbackHosts[host] = true
+                    }
+                    return@withContext html
+                } catch (fallbackErr: ChallengeRequiredException) {
+                    webViewFallbackHosts.remove(host)
+                    throw fallbackErr
+                }
+            }
+            throw e
         }
     }
 
@@ -152,34 +411,45 @@ class SiteClient {
         runCatching {
             val start = System.currentTimeMillis()
             val normalized = baseUrl.trimEnd('/')
-            val request = Request.Builder()
-                .url("$normalized/")
-                .get()
-                .build()
-            okHttpClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("HTTP ${resp.code}")
-                }
-                resp.body?.bytes()
-            }
+            getRawHtml("$normalized/")
             System.currentTimeMillis() - start
         }
     }
 
     private fun executeForHtml(request: Request): String {
         okHttpClient.newCall(request).execute().use { response ->
+            val body = response.body
+            val bytes = body?.bytes() ?: ByteArray(0)
+            val headerCharset = body?.contentType()?.charset()
+            val charset = detectCharset(bytes, headerCharset)
+            val html = if (bytes.isNotEmpty()) String(bytes, charset) else ""
+
+            val cfMitigated = response.header("Cf-Mitigated")
+            val serverHeader = response.header("Server")
+            if (isCloudflareChallengeHtml(response.code, cfMitigated, serverHeader, html)) {
+                throw ChallengeRequiredException(
+                    challengeUrl = response.request.url.toString(),
+                    host = response.request.url.host
+                )
+            }
+
             if (!response.isSuccessful) {
                 throw HttpStatusException(response.code)
             }
-            val body = response.body ?: throw IOException("响应内容为空")
-            val bytes = body.bytes()
-            val headerCharset = body.contentType()?.charset()
-            val charset = detectCharset(bytes, headerCharset)
-            return String(bytes, charset)
+            if (bytes.isEmpty()) {
+                throw IOException("响应内容为空")
+            }
+            return html
         }
     }
 
     class HttpStatusException(val code: Int) : IOException("请求失败 (HTTP $code)")
+
+    class ChallengeRequiredException(
+        val challengeUrl: String,
+        val host: String,
+        message: String = "当前站点需要完成网页人机验证"
+    ) : IOException(message)
 
     private fun detectCharset(bytes: ByteArray, headerCharset: Charset?): Charset {
         if (headerCharset != null) return headerCharset
@@ -194,6 +464,54 @@ class SiteClient {
     }
 
     companion object {
+        const val DEFAULT_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+        fun sanitizeWebViewUserAgent(rawUa: String): String {
+            return rawUa.trim().ifBlank { DEFAULT_MOBILE_UA }
+        }
+
+        fun isCloudflareChallengeHtml(
+            statusCode: Int,
+            cfMitigated: String?,
+            server: String?,
+            html: String
+        ): Boolean {
+            if (cfMitigated?.contains("challenge", ignoreCase = true) == true) {
+                return true
+            }
+            val hasChallengeMarkers =
+                html.contains("challenges.cloudflare.com", ignoreCase = true) ||
+                    html.contains("cf-turnstile", ignoreCase = true) ||
+                    html.contains("_cf_chl_opt", ignoreCase = true) ||
+                    html.contains("challenge-running", ignoreCase = true) ||
+                    html.contains("Just a moment", ignoreCase = true) ||
+                    html.contains("Verify you are human", ignoreCase = true) ||
+                    html.contains("确认您是真人") ||
+                    html.contains("请稍候")
+
+            if (statusCode in setOf(403, 503)) {
+                if (server?.contains("cloudflare", ignoreCase = true) == true || hasChallengeMarkers) {
+                    return true
+                }
+            }
+
+            if (statusCode == 200) {
+                val hasChallengeTitle =
+                    html.contains("<title>Just a moment", ignoreCase = true) ||
+                        html.contains("<title>请稍候", ignoreCase = true) ||
+                        html.contains("<title>Attention Required", ignoreCase = true)
+                val hasStrongScript =
+                    html.contains("_cf_chl_opt", ignoreCase = true) ||
+                        html.contains("challenges.cloudflare.com", ignoreCase = true) ||
+                        html.contains("cf-turnstile", ignoreCase = true)
+                if ((hasChallengeTitle || html.length < 25_000) && hasStrongScript) {
+                    return true
+                }
+            }
+            return false
+        }
+
         fun resolveUrl(baseUrl: String, pathOrUrl: String): String {
             val trimmed = pathOrUrl.trim()
             if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {

@@ -32,6 +32,9 @@ source.properties
 *.xml.bak
 
 # Private review & internal notes
+AGENTS.md
 ARCHITECTURE_REVIEW.md
+DEV_LOG.md
+PROJECT_STATE.md
 HANDOFF.md
 PRD.md

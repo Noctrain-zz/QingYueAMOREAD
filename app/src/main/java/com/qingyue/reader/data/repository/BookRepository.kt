@@ -7,14 +7,17 @@ import com.qingyue.reader.data.local.ParagraphSerializer
 import com.qingyue.reader.data.local.ReadingHistoryEntity
 import com.qingyue.reader.data.local.UserPreferencesRepository
 import com.qingyue.reader.data.model.BookDetail
+import com.qingyue.reader.data.model.BookSummary
 import com.qingyue.reader.data.model.ChapterContent
 import com.qingyue.reader.data.model.ChapterLoadResult
-import com.qingyue.reader.data.model.ChapterParagraph
 import com.qingyue.reader.data.model.HomeData
 import com.qingyue.reader.data.model.MirrorEntry
 import com.qingyue.reader.data.model.PagedBooks
 import com.qingyue.reader.data.model.RankBoard
 import com.qingyue.reader.data.model.SiteCatalog
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.model.SourceIds
+import com.qingyue.reader.data.remote.BranchSiteParser
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.remote.SiteParser
 import kotlinx.coroutines.CoroutineScope
@@ -24,15 +27,33 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
+
+data class ChallengePrompt(
+    val url: String,
+    val host: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
 
 class BookRepository(
     private val siteClient: SiteClient,
     private val db: AppDatabase,
-    val preferences: UserPreferencesRepository
+    val preferences: UserPreferencesRepository,
+    private val introIndexFile: File? = null
 ) {
     private val historyDao = db.readingHistoryDao()
     private val bookmarkDao = db.bookmarkDao()
@@ -47,6 +68,16 @@ class BookRepository(
     }
     private val pseudoStaticChapterRoute = ConcurrentHashMap<String, Boolean>()
     private val inFlightPrefetches = ConcurrentHashMap<String, Deferred<ChapterContent>>()
+    private val subPageSemaphore = Semaphore(4)
+    private val prefetchSemaphore = Semaphore(2)
+    private val introIndexLock = Any()
+    private val introIndex = ConcurrentHashMap<String, BookSummary>()
+
+    private val _pendingChallenge = MutableStateFlow<ChallengePrompt?>(null)
+    val pendingChallenge: StateFlow<ChallengePrompt?> = _pendingChallenge.asStateFlow()
+
+    private val _verificationVersion = MutableStateFlow(0)
+    val verificationVersion: StateFlow<Int> = _verificationVersion.asStateFlow()
 
     @Volatile
     private var lastActiveBaseUrl: String? = null
@@ -54,11 +85,21 @@ class BookRepository(
     companion object {
         private const val CACHE_KEY_PREFIX = "v2|"
         private const val MAX_MEMORY_CHAPTERS = 12
+        private const val MAX_INTRO_INDEX_SIZE = 600
     }
 
     init {
         persistenceScope.launch {
             runCatching { cacheDao.deleteLegacyCache(CACHE_KEY_PREFIX) }
+            runCatching { loadIntroIndexFromDisk() }
+            runCatching {
+                if (preferences.getActiveSourceKind() == SiteSourceKind.PRIMARY_BRANCH) {
+                    val primaryBase = preferences.getBaseUrlFor(SiteSourceKind.PRIMARY_BRANCH)
+                    if (primaryBase.isNotBlank() && siteClient.hasClearanceCookie(primaryBase)) {
+                        siteClient.warmWebViewOrigin(primaryBase)
+                    }
+                }
+            }
         }
     }
 
@@ -69,7 +110,47 @@ class BookRepository(
 
     fun getOkHttpClient() = siteClient.okHttpClient
 
+    fun getEffectiveUserAgent(): String = siteClient.getEffectiveUserAgent()
+
     fun getKnownMirrors(): List<MirrorEntry> = cachedMirrors
+
+    fun hasClearanceCookie(baseUrl: String): Boolean = siteClient.hasClearanceCookie(baseUrl)
+
+    fun clearSiteCookies(baseUrl: String) {
+        siteClient.clearCookiesForHost(baseUrl)
+    }
+
+    fun notifyChallengeRequired(url: String, host: String) {
+        val current = _pendingChallenge.value
+        if (current != null) {
+            return
+        }
+        _pendingChallenge.value = ChallengePrompt(url = url, host = host)
+    }
+
+    fun requestManualVerification(baseUrl: String) {
+        val normalized = UserPreferencesRepository.normalizeBaseUrlOrEmpty(baseUrl)
+        if (normalized.isBlank()) return
+        val target = if (normalized.endsWith("/")) normalized else "$normalized/"
+        val host = normalized.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+        _pendingChallenge.value = ChallengePrompt(url = target, host = host)
+    }
+
+    fun dismissChallenge() {
+        _pendingChallenge.value = null
+    }
+
+    fun onChallengeVerified(verifiedUrl: String, verifiedHtml: String? = null) {
+        _pendingChallenge.value = null
+        if (!verifiedHtml.isNullOrBlank()) {
+            siteClient.primeVerifiedHtml(verifiedUrl, verifiedHtml)
+        }
+        siteClient.preferWebViewForHost(verifiedUrl)
+        persistenceScope.launch {
+            runCatching { siteClient.warmWebViewOrigin(verifiedUrl) }
+        }
+        _verificationVersion.value = _verificationVersion.value + 1
+    }
 
     fun observeHistory(): Flow<List<ReadingHistoryEntity>> = historyDao.observeAll()
 
@@ -97,9 +178,22 @@ class BookRepository(
         cachedMirrors
     }
 
-    suspend fun getHome(): HomeData = withMirrorFailover { baseUrl ->
-        val html = siteClient.getHtml(baseUrl, "/")
-        SiteParser.parseHome(html, baseUrl)
+    suspend fun getHome(): HomeData {
+        val kind = preferences.getActiveSourceKind()
+        return executeForSource(kind).let { (home, _) -> home }
+    }
+
+    private suspend fun executeForSource(kind: SiteSourceKind): Pair<HomeData, String> {
+        return executeForSourceWithBase(kind) { baseUrl ->
+            val html = siteClient.getHtml(baseUrl, "/")
+            val home = if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                BranchSiteParser.parseHome(html, baseUrl)
+            } else {
+                SiteParser.parseHome(html, baseUrl)
+            }
+            indexHomeSummaries(home)
+            home
+        }
     }
 
     suspend fun getShuku(
@@ -108,48 +202,74 @@ class BookRepository(
         finishedOnly: Boolean,
         page: Int,
         explicitUrl: String? = null
-    ): PagedBooks = withMirrorFailover { baseUrl ->
-        if (!explicitUrl.isNullOrBlank()) {
-            val html = siteClient.getHtml(baseUrl, explicitUrl)
-            return@withMirrorFailover SiteParser.parseShuku(html, baseUrl, page)
-        }
-
-        val candidates = buildShukuPaths(categoryId, order, finishedOnly, page)
-        var lastError: Throwable? = null
-        for (path in candidates) {
-            val attempt = runCatching {
-                val html = siteClient.getHtml(baseUrl, path)
-                SiteParser.parseShuku(html, baseUrl, page)
-            }
-            val parsed = attempt.getOrNull()
-            if (parsed != null && parsed.books.isNotEmpty()) {
-                return@withMirrorFailover parsed
-            }
-            if (attempt.isFailure) {
-                val err = attempt.exceptionOrNull()
-                lastError = err
-                // Abort same-host fallback if network timed out or failed (not HTTP 404)
-                if (err !is SiteClient.HttpStatusException || err.code != 404) {
-                    throw err!!
+    ): PagedBooks {
+        val kind = preferences.getActiveSourceKind()
+        return executeForSourceWithBase(kind) { baseUrl ->
+            if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                val path = if (!explicitUrl.isNullOrBlank()) {
+                    explicitUrl
+                } else {
+                    val safeCat = categoryId.ifBlank { "0" }
+                    val safeOrder = order.ifBlank { "lastupdate" }
+                    val safeStatus = if (finishedOnly) "2" else "0"
+                    "/shuku/$safeCat-$safeOrder-$safeStatus-${page.coerceAtLeast(1)}.html"
                 }
-            } else if (path == candidates.last() && parsed != null) {
-                return@withMirrorFailover parsed
+                val html = siteClient.getHtml(baseUrl, path)
+                return@executeForSourceWithBase BranchSiteParser.parseShuku(html, baseUrl, page)
             }
-        }
-        throw (lastError ?: IOException("书库加载失败"))
+
+            if (!explicitUrl.isNullOrBlank()) {
+                val html = siteClient.getHtml(baseUrl, explicitUrl)
+                return@executeForSourceWithBase SiteParser.parseShuku(html, baseUrl, page)
+            }
+
+            val candidates = buildShukuPaths(categoryId, order, finishedOnly, page)
+            var lastError: Throwable? = null
+            for (path in candidates) {
+                val attempt = runCatching {
+                    val html = siteClient.getHtml(baseUrl, path)
+                    SiteParser.parseShuku(html, baseUrl, page)
+                }
+                val parsed = attempt.getOrNull()
+                if (parsed != null && parsed.books.isNotEmpty()) {
+                    return@executeForSourceWithBase parsed
+                }
+                if (attempt.isFailure) {
+                    val err = attempt.exceptionOrNull()
+                    lastError = err
+                    if (err is SiteClient.ChallengeRequiredException) {
+                        throw err
+                    }
+                    if (err !is SiteClient.HttpStatusException || err.code != 404) {
+                        throw err!!
+                    }
+                } else if (path == candidates.last() && parsed != null) {
+                    return@executeForSourceWithBase parsed
+                }
+            }
+            throw (lastError ?: IOException("书库加载失败"))
+        }.first
     }
 
-    suspend fun getTopRanks(): List<RankBoard> = withMirrorFailover { baseUrl ->
-        try {
-            val html = siteClient.getHtml(baseUrl, "/rank.html")
-            val parsed = SiteParser.parseTop(html, baseUrl)
-            if (parsed.isNotEmpty()) return@withMirrorFailover parsed
-        } catch (e: SiteClient.HttpStatusException) {
-            if (e.code != 404) throw e
-        }
+    suspend fun getTopRanks(): List<RankBoard> {
+        val kind = preferences.getActiveSourceKind()
+        return executeForSourceWithBase(kind) { baseUrl ->
+            if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                val html = siteClient.getHtml(baseUrl, "/")
+                return@executeForSourceWithBase BranchSiteParser.parseHome(html, baseUrl).rankBoards
+            }
 
-        val fallbackHtml = siteClient.getHtml(baseUrl, "/wap.php?action=top")
-        SiteParser.parseTop(fallbackHtml, baseUrl)
+            try {
+                val html = siteClient.getHtml(baseUrl, "/rank.html")
+                val parsed = SiteParser.parseTop(html, baseUrl)
+                if (parsed.isNotEmpty()) return@executeForSourceWithBase parsed
+            } catch (e: SiteClient.HttpStatusException) {
+                if (e.code != 404) throw e
+            }
+
+            val fallbackHtml = siteClient.getHtml(baseUrl, "/wap.php?action=top")
+            SiteParser.parseTop(fallbackHtml, baseUrl)
+        }.first
     }
 
     suspend fun search(
@@ -157,39 +277,131 @@ class BookRepository(
         page: Int,
         nextUrl: String? = null,
         saveRecent: Boolean = true
-    ): PagedBooks = withMirrorFailover { baseUrl ->
-        if (page == 1 && saveRecent) {
-            preferences.addRecentSearch(keyword)
+    ): PagedBooks {
+        val trimmed = keyword.trim()
+        val kind = preferences.getActiveSourceKind()
+
+        if (kind == SiteSourceKind.PRIMARY_BRANCH && trimmed.isNotEmpty()) {
+            val gbkByteSize = trimmed.toByteArray(Charset.forName("GBK")).size
+            if (gbkByteSize < 3) {
+                throw IOException("主书源搜索关键词需至少 2 个汉字或 3 个字符")
+            }
         }
-        val html = siteClient.postSearchHtml(baseUrl, keyword, page, nextUrl, useGbk = false)
-        val parsed = SiteParser.parseSearch(html, baseUrl, page)
-        if (page == 1 && parsed.books.isEmpty() && html.contains("GBK", ignoreCase = true)) {
-            val gbkHtml = siteClient.postSearchHtml(baseUrl, keyword, page, nextUrl, useGbk = true)
-            return@withMirrorFailover SiteParser.parseSearch(gbkHtml, baseUrl, page)
+
+        val remote = executeForSourceWithBase(kind) { baseUrl ->
+            if (page == 1 && saveRecent && trimmed.isNotEmpty()) {
+                preferences.addRecentSearch(trimmed)
+            }
+            if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                val html = siteClient.postBranchSearchHtml(baseUrl, trimmed, page)
+                val parsed = BranchSiteParser.parseSearch(html, baseUrl, page)
+                if (parsed.books.isEmpty()) {
+                    BranchSiteParser.extractSearchNotice(html)?.let { notice ->
+                        throw IOException(notice)
+                    }
+                }
+                return@executeForSourceWithBase parsed
+            }
+
+            val html = siteClient.postSearchHtml(baseUrl, trimmed, page, nextUrl, useGbk = false)
+            var parsed = SiteParser.parseSearch(html, baseUrl, page)
+            val hasNonAscii = trimmed.any { it.code > 127 }
+            val explicitUtf8 = html.contains("charset=utf-8", ignoreCase = true) ||
+                html.contains("charset=\"utf-8\"", ignoreCase = true)
+            if (page == 1 && parsed.books.isEmpty() &&
+                (html.contains("GBK", ignoreCase = true) || (hasNonAscii && !explicitUtf8))
+            ) {
+                val gbkHtml = siteClient.postSearchHtml(baseUrl, trimmed, page, nextUrl, useGbk = true)
+                parsed = SiteParser.parseSearch(gbkHtml, baseUrl, page)
+            }
+            parsed
+        }.first
+
+        if (page != 1 || trimmed.isEmpty()) {
+            return remote
         }
-        parsed
+
+        val localMatches = queryIntroIndex(trimmed, kind)
+        if (localMatches.isEmpty()) {
+            return remote
+        }
+        val localById = localMatches.associateBy { it.bookId }
+        val enrichedRemote = remote.books.map { book ->
+            val indexed = localById[book.bookId]
+            if (book.summary.isBlank() && indexed != null && indexed.summary.isNotBlank()) {
+                book.copy(summary = indexed.summary)
+            } else {
+                book
+            }
+        }
+        val remoteIds = enrichedRemote.mapTo(HashSet()) { it.bookId }
+        val extraIntroHits = localMatches.filter { it.bookId !in remoteIds }
+        val mergedBooks = (enrichedRemote + extraIntroHits).distinctBy { it.bookId }
+        return remote.copy(books = mergedBooks)
     }
 
-    suspend fun getAuthorBooks(authorId: String?, authorName: String): PagedBooks =
-        withMirrorFailover { baseUrl ->
+    suspend fun getAuthorBooks(authorId: String?, authorName: String): PagedBooks {
+        val kind = if (!authorId.isNullOrBlank()) {
+            SiteSourceKind.BACKUP_LEGACY
+        } else {
+            preferences.getActiveSourceKind()
+        }
+
+        return executeForSourceWithBase(kind) { baseUrl ->
+            val cleanName = authorName.trim()
+            if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                if (cleanName.isEmpty()) {
+                    return@executeForSourceWithBase PagedBooks("作者作品集", emptyList(), 1, 1, null)
+                }
+                val encodedAuthor = URLEncoder.encode(cleanName, "GBK")
+                val authorPage = runCatching {
+                    val html = siteClient.getHtml(baseUrl, "/author.php?author=$encodedAuthor")
+                    BranchSiteParser.parseAuthorBooks(html, baseUrl, cleanName)
+                }
+                authorPage.exceptionOrNull()?.let { err ->
+                    if (err is SiteClient.ChallengeRequiredException) throw err
+                }
+                val parsedAuthor = authorPage.getOrNull()
+                if (parsedAuthor != null && parsedAuthor.books.isNotEmpty()) {
+                    return@executeForSourceWithBase parsedAuthor
+                }
+
+                if (cleanName.toByteArray(Charset.forName("GBK")).size >= 3) {
+                    val searchHtml = siteClient.postBranchSearchHtml(baseUrl, cleanName, 1)
+                    val searchResult = BranchSiteParser.parseSearch(searchHtml, baseUrl, 1)
+                    val matched = searchResult.books.filter {
+                        it.author.equals(cleanName, ignoreCase = true) ||
+                            it.author.contains(cleanName, ignoreCase = true)
+                    }
+                    return@executeForSourceWithBase PagedBooks(
+                        title = "${cleanName}作品集",
+                        books = matched.ifEmpty { searchResult.books },
+                        currentPage = searchResult.currentPage,
+                        totalPages = searchResult.totalPages,
+                        nextPageUrl = searchResult.nextPageUrl,
+                        prevPageUrl = searchResult.prevPageUrl,
+                        pageUrls = searchResult.pageUrls
+                    )
+                }
+                return@executeForSourceWithBase PagedBooks("${cleanName}作品集", emptyList(), 1, 1, null)
+            }
+
             if (!authorId.isNullOrBlank()) {
                 try {
                     val html = siteClient.getHtml(baseUrl, "/writer/$authorId.html")
                     val parsed = SiteParser.parseAuthorBooks(html, baseUrl, authorName)
-                    if (parsed.books.isNotEmpty()) return@withMirrorFailover parsed
+                    if (parsed.books.isNotEmpty()) return@executeForSourceWithBase parsed
                 } catch (e: SiteClient.HttpStatusException) {
                     if (e.code != 404) throw e
                 }
                 val wapHtml = siteClient.getHtml(baseUrl, "/wap.php?action=list&type=zuozhe&id=$authorId")
-                return@withMirrorFailover SiteParser.parseAuthorBooks(wapHtml, baseUrl, authorName)
+                return@executeForSourceWithBase SiteParser.parseAuthorBooks(wapHtml, baseUrl, authorName)
             }
 
-            val cleanName = authorName.trim()
             if (cleanName.isEmpty()) {
-                return@withMirrorFailover PagedBooks("作者作品集", emptyList(), 1, 1, null)
+                return@executeForSourceWithBase PagedBooks("作者作品集", emptyList(), 1, 1, null)
             }
 
-            // Search by author name (without saving into user's search history)
             val searchHtml = siteClient.postSearchHtml(baseUrl, cleanName, 1, null, useGbk = false)
             var searchResult = SiteParser.parseSearch(searchHtml, baseUrl, 1)
             if (searchResult.books.isEmpty() && searchHtml.contains("GBK", ignoreCase = true)) {
@@ -208,7 +420,7 @@ class BookRepository(
                     SiteParser.parseAuthorBooks(writerHtml, baseUrl, cleanName)
                 }.getOrNull()
                 if (writerResult != null && writerResult.books.isNotEmpty()) {
-                    return@withMirrorFailover writerResult
+                    return@executeForSourceWithBase writerResult
                 }
             }
 
@@ -221,36 +433,64 @@ class BookRepository(
                 prevPageUrl = searchResult.prevPageUrl,
                 pageUrls = searchResult.pageUrls
             )
-        }
+        }.first
+    }
 
     suspend fun getBookDetail(
         bookId: String,
         page: Int = 1,
         explicitUrl: String? = null
-    ): BookDetail = withMirrorFailover { baseUrl ->
-        if (!explicitUrl.isNullOrBlank()) {
-            val html = siteClient.getHtml(baseUrl, explicitUrl)
-            return@withMirrorFailover SiteParser.parseBookDetail(html, baseUrl, bookId, page)
-        }
+    ): BookDetail {
+        val kind = SourceIds.kindOf(bookId)
+        val detail = executeForSourceWithBase(kind) { baseUrl ->
+            if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                val rawBookId = SourceIds.decodeRawBookId(bookId)
+                val targetPath = explicitUrl?.takeIf { it.isNotBlank() }
+                    ?: SourceIds.primaryBookPath(rawBookId, page)
+                val html = siteClient.getHtml(baseUrl, targetPath)
+                val parsedDetail = BranchSiteParser.parseBookDetail(html, baseUrl, bookId, page)
+                indexBookDetail(parsedDetail)
+                return@executeForSourceWithBase parsedDetail
+            }
 
-        if (page == 1) {
-            try {
-                val html = siteClient.getHtml(baseUrl, "/list/$bookId.html")
-                val staticDetail = SiteParser.parseBookDetail(html, baseUrl, bookId, page)
-                if (staticDetail.chapters.isNotEmpty() || staticDetail.intro.isNotBlank()) {
-                    return@withMirrorFailover staticDetail
+            val parsedDetail = if (!explicitUrl.isNullOrBlank()) {
+                val html = siteClient.getHtml(baseUrl, explicitUrl)
+                SiteParser.parseBookDetail(html, baseUrl, bookId, page)
+            } else if (page == 1) {
+                val staticDetail = try {
+                    val html = siteClient.getHtml(baseUrl, "/list/$bookId.html")
+                    SiteParser.parseBookDetail(html, baseUrl, bookId, page)
+                        .takeIf { it.chapters.isNotEmpty() || it.intro.isNotBlank() }
+                } catch (e: SiteClient.HttpStatusException) {
+                    if (e.code != 404) throw e
+                    null
                 }
-            } catch (e: SiteClient.HttpStatusException) {
-                if (e.code != 404) throw e
+                staticDetail ?: run {
+                    val wapHtml = siteClient.getHtml(baseUrl, "/wap.php?action=list&id=$bookId")
+                    SiteParser.parseBookDetail(wapHtml, baseUrl, bookId, page)
+                }
+            } else {
+                val wapHtml = siteClient.getHtml(baseUrl, "/wap.php?action=list&id=$bookId&pageno=$page")
+                SiteParser.parseBookDetail(wapHtml, baseUrl, bookId, page)
+            }
+            indexBookDetail(parsedDetail)
+            parsedDetail
+        }.first
+
+        if (page == 1 && explicitUrl == null) {
+            persistenceScope.launch {
+                val targetChapterId = runCatching {
+                    historyDao.getByBookId(bookId)?.lastChapterId
+                }.getOrNull()
+                    ?: detail.firstChapterId
+                    ?: detail.chapters.firstOrNull()?.chapterId
+                if (!targetChapterId.isNullOrBlank()) {
+                    delay(260L)
+                    runCatching { prefetchChapter(targetChapterId) }
+                }
             }
         }
-
-        val wapPath = buildString {
-            append("/wap.php?action=list&id=$bookId")
-            if (page > 1) append("&pageno=$page")
-        }
-        val wapHtml = siteClient.getHtml(baseUrl, wapPath)
-        SiteParser.parseBookDetail(wapHtml, baseUrl, bookId, page)
+        return detail
     }
 
     /**
@@ -281,7 +521,8 @@ class BookRepository(
      */
     suspend fun prefetchChapter(chapterId: String) {
         if (chapterId.isBlank()) return
-        val currentBase = preferences.getBaseUrl()
+        val kind = SourceIds.kindOf(chapterId)
+        val currentBase = preferences.getBaseUrlFor(kind)
         if (currentBase.isBlank()) return
         lastActiveBaseUrl = currentBase
 
@@ -315,16 +556,18 @@ class BookRepository(
 
         val deferred = persistenceScope.async {
             try {
-                val stage1 = loadChapterFirstPageRemote(chapterId)
-                if (stage1.remainingPageUrls.isEmpty()) {
-                    stage1.content
-                } else {
-                    fetchChapterRemainingPages(
-                        chapterId = chapterId,
-                        activeBaseUrl = stage1.activeBaseUrl,
-                        baseContent = stage1.content,
-                        remainingPageUrls = stage1.remainingPageUrls
-                    )
+                prefetchSemaphore.withPermit {
+                    val stage1 = loadChapterFirstPageRemote(chapterId, notifyChallenge = false)
+                    if (stage1.remainingPageUrls.isEmpty()) {
+                        stage1.content
+                    } else {
+                        fetchChapterRemainingPages(
+                            chapterId = chapterId,
+                            activeBaseUrl = stage1.activeBaseUrl,
+                            baseContent = stage1.content,
+                            remainingPageUrls = stage1.remainingPageUrls
+                        )
+                    }
                 }
             } finally {
                 inFlightPrefetches.remove(prefetchKey)
@@ -346,9 +589,10 @@ class BookRepository(
      * Stage 2 ([fetchChapterRemainingPages]) loads remaining sub-pages concurrently and persists to cache.
      */
     suspend fun getChapterFirstPage(chapterId: String, forceRefresh: Boolean = false): ChapterLoadResult {
-        val currentBase = preferences.getBaseUrl()
+        val kind = SourceIds.kindOf(chapterId)
+        val currentBase = preferences.getBaseUrlFor(kind)
         if (currentBase.isBlank()) {
-            throw IOException("尚未配置书源域名，请前往「设置 → 书源与网络」填写可用站点地址")
+            throw IOException("尚未配置${kind.label}域名，请前往「设置 → 书源与网络」填写可用站点地址")
         }
         lastActiveBaseUrl = currentBase
 
@@ -382,11 +626,27 @@ class BookRepository(
             }
         }
 
-        return loadChapterFirstPageRemote(chapterId)
+        return loadChapterFirstPageRemote(chapterId, notifyChallenge = true)
     }
 
-    private suspend fun loadChapterFirstPageRemote(chapterId: String): ChapterLoadResult {
-        val (firstPage, activeBase) = withMirrorFailoverWithBase { baseUrl ->
+    private suspend fun loadChapterFirstPageRemote(
+        chapterId: String,
+        notifyChallenge: Boolean
+    ): ChapterLoadResult {
+        val kind = SourceIds.kindOf(chapterId)
+        val (firstPage, activeBase) = executeForSourceWithBase(kind, notifyChallenge = notifyChallenge) { baseUrl ->
+            if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+                val (rawBookId, rawChapterId) = SourceIds.decodePrimaryChapterId(chapterId)
+                    ?: throw IOException("无效的主书源章节标识")
+                val html = siteClient.getHtml(baseUrl, SourceIds.primaryChapterPath(rawBookId, rawChapterId))
+                return@executeForSourceWithBase BranchSiteParser.parseChapterPage(
+                    html = html,
+                    baseUrl = baseUrl,
+                    encodedBookId = SourceIds.encodePrimaryBookId(rawBookId),
+                    encodedChapterId = chapterId
+                )
+            }
+
             val preferStatic = pseudoStaticChapterRoute[baseUrl] != false
             val parsedStatic = if (preferStatic) {
                 try {
@@ -447,20 +707,35 @@ class BookRepository(
         remainingPageUrls: List<String>
     ): ChapterContent {
         if (remainingPageUrls.isEmpty()) return baseContent
+        val kind = SourceIds.kindOf(chapterId)
+        val rawBookId = SourceIds.decodePrimaryChapterId(chapterId)?.first
+            ?: baseContent.bookId?.let { SourceIds.decodeRawBookId(it) }
+            ?: ""
 
         val subPages = coroutineScope {
             remainingPageUrls.map { subUrl ->
                 async {
-                    runCatching {
-                        val subHtml = siteClient.getHtml(activeBaseUrl, subUrl)
-                        SiteParser.parseChapterPage(subHtml, activeBaseUrl, chapterId)
-                    }.getOrNull()
+                    subPageSemaphore.withPermit {
+                        runCatching {
+                            val subHtml = siteClient.getHtml(activeBaseUrl, subUrl)
+                            if (kind == SiteSourceKind.PRIMARY_BRANCH && rawBookId.isNotBlank()) {
+                                BranchSiteParser.parseChapterPage(
+                                    html = subHtml,
+                                    baseUrl = activeBaseUrl,
+                                    encodedBookId = SourceIds.encodePrimaryBookId(rawBookId),
+                                    encodedChapterId = chapterId
+                                )
+                            } else {
+                                SiteParser.parseChapterPage(subHtml, activeBaseUrl, chapterId)
+                            }
+                        }.getOrNull()
+                    }
                 }
             }.awaitAll()
         }
 
         val loadedSubPages = subPages.filterNotNull()
-        val pageParagraphLists = mutableListOf<List<ChapterParagraph>>()
+        val pageParagraphLists = mutableListOf<List<com.qingyue.reader.data.model.ChapterParagraph>>()
         pageParagraphLists.add(baseContent.paragraphs)
         var resolvedPrev = baseContent.prevChapterId
         var resolvedNext = baseContent.nextChapterId
@@ -525,6 +800,7 @@ class BookRepository(
         if (page == 1 && !finishedOnly && categoryId.isBlank()) {
             when (order) {
                 "0" -> paths.add("/book/index.html")
+                "1" -> paths.add("/book/rate_1.html")
                 "2" -> paths.add("/book/rate_2.html")
                 "3" -> paths.add("/book/rate_3.html")
                 "4" -> paths.add("/book/rate_4.html")
@@ -545,20 +821,49 @@ class BookRepository(
         return paths.distinct()
     }
 
-    private suspend fun <T> withMirrorFailover(block: suspend (baseUrl: String) -> T): T {
-        return withMirrorFailoverWithBase(block).first
+    private suspend fun <T> executeForSourceWithBase(
+        kind: SiteSourceKind,
+        notifyChallenge: Boolean = true,
+        block: suspend (baseUrl: String) -> T
+    ): Pair<T, String> {
+        if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+            val primaryBase = preferences.getBaseUrlFor(SiteSourceKind.PRIMARY_BRANCH)
+            if (primaryBase.isBlank()) {
+                throw IOException("尚未配置主书源域名，请前往「设置 → 书源与网络」填写可用站点地址")
+            }
+            return try {
+                block(primaryBase) to primaryBase
+            } catch (e: SiteClient.ChallengeRequiredException) {
+                if (notifyChallenge) {
+                    notifyChallengeRequired(e.challengeUrl, e.host)
+                }
+                throw e
+            }
+        }
+
+        return withMirrorFailoverWithBase(notifyChallenge = notifyChallenge, block = block)
     }
 
-    private suspend fun <T> withMirrorFailoverWithBase(block: suspend (baseUrl: String) -> T): Pair<T, String> {
-        val currentBase = preferences.getBaseUrl()
+    private suspend fun <T> withMirrorFailoverWithBase(
+        notifyChallenge: Boolean = true,
+        block: suspend (baseUrl: String) -> T
+    ): Pair<T, String> {
+        val currentBase = preferences.getBaseUrlFor(SiteSourceKind.BACKUP_LEGACY)
         if (currentBase.isBlank()) {
             val fallbackMirror = SiteCatalog.DEFAULT_MIRRORS
-                .map { UserPreferencesRepository.normalizeBaseUrl(it) }
+                .map { UserPreferencesRepository.normalizeBaseUrlOrEmpty(it) }
                 .firstOrNull { it.isNotBlank() && it !in SiteCatalog.DEPRECATED_URLS }
-                ?: throw IOException("尚未配置书源域名，请前往「设置 → 书源与网络」填写可用站点地址")
-            val result = block(fallbackMirror)
-            preferences.setBaseUrl(fallbackMirror)
-            return result to fallbackMirror
+                ?: throw IOException("尚未配置备用书源域名，请前往「设置 → 书源与网络」填写可用站点地址")
+            return try {
+                val result = block(fallbackMirror)
+                preferences.setBackupBaseUrl(fallbackMirror)
+                result to fallbackMirror
+            } catch (e: SiteClient.ChallengeRequiredException) {
+                if (notifyChallenge) {
+                    notifyChallengeRequired(e.challengeUrl, e.host)
+                }
+                throw e
+            }
         }
 
         val firstAttempt = runCatching { block(currentBase) }
@@ -567,6 +872,13 @@ class BookRepository(
         }
 
         val primaryErr = firstAttempt.exceptionOrNull()
+        if (primaryErr is SiteClient.ChallengeRequiredException) {
+            if (notifyChallenge) {
+                notifyChallengeRequired(primaryErr.challengeUrl, primaryErr.host)
+            }
+            throw primaryErr
+        }
+
         val releaseMirrors = if (SiteCatalog.RELEASE_PAGE_URL.isNotBlank()) {
             runCatching { syncMirrorsFromReleasePage().getOrNull() }.getOrNull().orEmpty()
         } else {
@@ -576,7 +888,7 @@ class BookRepository(
             releaseMirrors.filter { it.isAvailable }.map { it.url } +
                 SiteCatalog.DEFAULT_MIRRORS
             )
-            .map { UserPreferencesRepository.normalizeBaseUrl(it) }
+            .map { UserPreferencesRepository.normalizeBaseUrlOrEmpty(it) }
             .distinct()
             .filter { it.isNotBlank() && it != currentBase && it !in SiteCatalog.DEPRECATED_URLS }
             .take(2)
@@ -584,8 +896,15 @@ class BookRepository(
         for (candidate in candidates) {
             val attempt = runCatching { block(candidate) }
             if (attempt.isSuccess) {
-                preferences.setBaseUrl(candidate)
+                preferences.setBackupBaseUrl(candidate)
                 return attempt.getOrThrow() to candidate
+            }
+            val candidateErr = attempt.exceptionOrNull()
+            if (candidateErr is SiteClient.ChallengeRequiredException) {
+                if (notifyChallenge) {
+                    notifyChallengeRequired(candidateErr.challengeUrl, candidateErr.host)
+                }
+                throw candidateErr
             }
         }
         throw (primaryErr ?: IOException("线路连接超时，请检查网络或更换域名"))
@@ -699,10 +1018,140 @@ class BookRepository(
     }
 
     suspend fun testDomainConnection(url: String): Result<Long> {
-        val normalized = UserPreferencesRepository.normalizeBaseUrl(url)
+        val normalized = UserPreferencesRepository.normalizeBaseUrlOrEmpty(url)
         if (normalized.isBlank()) {
             return Result.failure(IOException("请先填写有效的书源域名"))
         }
-        return siteClient.testConnection(normalized)
+        val result = siteClient.testConnection(normalized)
+        result.exceptionOrNull()?.let { err ->
+            if (err is SiteClient.ChallengeRequiredException) {
+                notifyChallengeRequired(err.challengeUrl, err.host)
+                return Result.failure(IOException("需完成网页人机验证"))
+            }
+        }
+        return result
+    }
+
+    private fun indexHomeSummaries(home: HomeData) {
+        val candidates = buildList {
+            home.hotFeatured?.let { add(it) }
+            addAll(home.featuredBanners)
+            addAll(home.hotList)
+            addAll(home.newBooks)
+            addAll(home.finishedBooks)
+            addAll(home.recentUpdates)
+        }.filter { it.bookId.isNotBlank() && it.summary.isNotBlank() }
+        if (candidates.isEmpty()) return
+
+        var changed = false
+        candidates.forEach { summaryBook ->
+            val prev = introIndex[summaryBook.bookId]
+            if (prev == null || prev.summary != summaryBook.summary || prev.title != summaryBook.title) {
+                introIndex[summaryBook.bookId] = summaryBook
+                changed = true
+            }
+        }
+        if (changed) {
+            trimAndPersistIntroIndexAsync()
+        }
+    }
+
+    private fun indexBookDetail(detail: BookDetail) {
+        val cleanIntro = detail.intro.trim()
+        if (detail.bookId.isBlank() || cleanIntro.isBlank()) return
+        val entry = BookSummary(
+            bookId = detail.bookId,
+            title = detail.title,
+            author = detail.author,
+            authorId = detail.authorId,
+            category = detail.category,
+            coverUrl = detail.coverUrl,
+            summary = cleanIntro,
+            wordCount = detail.wordCount,
+            updatedAt = detail.updatedAt,
+            status = detail.status
+        )
+        val prev = introIndex[detail.bookId]
+        if (prev == null || prev.summary != cleanIntro || prev.title != detail.title) {
+            introIndex[detail.bookId] = entry
+            trimAndPersistIntroIndexAsync()
+        }
+    }
+
+    private fun queryIntroIndex(keyword: String, kind: SiteSourceKind): List<BookSummary> {
+        val needle = keyword.trim()
+        if (needle.isEmpty() || introIndex.isEmpty()) return emptyList()
+        return introIndex.values.filter { book ->
+            SourceIds.kindOf(book.bookId) == kind && (
+                book.summary.contains(needle, ignoreCase = true) ||
+                    book.title.contains(needle, ignoreCase = true) ||
+                    book.author.contains(needle, ignoreCase = true)
+                )
+        }.sortedByDescending { book ->
+            (if (book.summary.contains(needle, ignoreCase = true)) 2 else 0) +
+                (if (book.title.contains(needle, ignoreCase = true)) 1 else 0)
+        }
+    }
+
+    private fun trimAndPersistIntroIndexAsync() {
+        if (introIndexFile == null) return
+        persistenceScope.launch {
+            runCatching {
+                synchronized(introIndexLock) {
+                    if (introIndex.size > MAX_INTRO_INDEX_SIZE) {
+                        val overflow = introIndex.size - MAX_INTRO_INDEX_SIZE
+                        introIndex.keys.take(overflow).forEach { introIndex.remove(it) }
+                    }
+                    val array = JSONArray()
+                    introIndex.values.forEach { book ->
+                        array.put(
+                            JSONObject().apply {
+                                put("bookId", book.bookId)
+                                put("title", book.title)
+                                put("author", book.author)
+                                put("authorId", book.authorId.orEmpty())
+                                put("category", book.category)
+                                put("coverUrl", book.coverUrl.orEmpty())
+                                put("summary", book.summary)
+                                put("wordCount", book.wordCount)
+                                put("updatedAt", book.updatedAt)
+                                put("status", book.status)
+                            }
+                        )
+                    }
+                    introIndexFile.parentFile?.mkdirs()
+                    introIndexFile.writeText(array.toString(), Charsets.UTF_8)
+                }
+            }
+        }
+    }
+
+    private fun loadIntroIndexFromDisk() {
+        val file = introIndexFile ?: return
+        if (!file.isFile) return
+        val raw = file.readText(Charsets.UTF_8)
+        if (raw.isBlank()) return
+        val array = JSONArray(raw)
+        synchronized(introIndexLock) {
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val bookId = obj.optString("bookId").trim()
+                val title = obj.optString("title").trim()
+                val summary = obj.optString("summary").trim()
+                if (bookId.isEmpty() || title.isEmpty() || summary.isEmpty()) continue
+                introIndex[bookId] = BookSummary(
+                    bookId = bookId,
+                    title = title,
+                    author = obj.optString("author"),
+                    authorId = obj.optString("authorId").takeIf { it.isNotBlank() },
+                    category = obj.optString("category"),
+                    coverUrl = obj.optString("coverUrl").takeIf { it.isNotBlank() },
+                    summary = summary,
+                    wordCount = obj.optString("wordCount"),
+                    updatedAt = obj.optString("updatedAt"),
+                    status = obj.optString("status")
+                )
+            }
+        }
     }
 }

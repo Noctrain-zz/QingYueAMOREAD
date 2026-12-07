@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.qingyue.reader.data.model.AppThemeMode
 import com.qingyue.reader.data.model.ReaderTheme
 import com.qingyue.reader.data.model.SiteCatalog
+import com.qingyue.reader.data.model.SiteSourceKind
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -18,18 +19,25 @@ import kotlinx.coroutines.flow.map
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "qingyue_prefs")
 
 data class UserPreferences(
-    val baseUrl: String = SiteCatalog.DEFAULT_BASE_URL,
+    val activeSourceKind: SiteSourceKind = SiteCatalog.DEFAULT_SOURCE_KIND,
+    val primaryBaseUrl: String = SiteCatalog.PRIMARY_BASE_URL,
+    val backupBaseUrl: String = SiteCatalog.DEFAULT_BASE_URL,
     val readerTheme: ReaderTheme = ReaderTheme.WHITE,
     val fontSizeSp: Float = 19f,
     val lineHeightMultiplier: Float = 1.75f,
     val appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val recentSearches: List<String> = emptyList(),
     val hasSeenReaderSwipeGuide: Boolean = false
-)
+) {
+    val baseUrl: String
+        get() = if (activeSourceKind == SiteSourceKind.PRIMARY_BRANCH) primaryBaseUrl else backupBaseUrl
+}
 
 class UserPreferencesRepository(private val context: Context) {
 
     private object Keys {
+        val ACTIVE_SOURCE_KIND = stringPreferencesKey("active_source_kind")
+        val PRIMARY_BASE_URL = stringPreferencesKey("primary_base_url")
         val BASE_URL = stringPreferencesKey("base_url")
         val READER_THEME = stringPreferencesKey("reader_theme")
         val FONT_SIZE_SP = floatPreferencesKey("font_size_sp")
@@ -44,14 +52,32 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
-        val rawBase = normalizeBaseUrl(prefs[Keys.BASE_URL] ?: SiteCatalog.DEFAULT_BASE_URL)
-        val effectiveBase = if (rawBase in SiteCatalog.DEPRECATED_URLS) {
-            SiteCatalog.DEFAULT_BASE_URL
+        val rawKind = prefs[Keys.ACTIVE_SOURCE_KIND]
+        val activeKind = SiteSourceKind.fromId(rawKind)
+
+        val storedPrimary = prefs[Keys.PRIMARY_BASE_URL]
+        val primaryUrl = if (storedPrimary != null) {
+            normalizeBaseUrlOrEmpty(storedPrimary)
         } else {
-            rawBase
+            normalizeBaseUrlOrEmpty(SiteCatalog.PRIMARY_BASE_URL)
         }
+
+        val storedBackup = prefs[Keys.BASE_URL]
+        val rawBackup = if (storedBackup != null) {
+            normalizeBaseUrlOrEmpty(storedBackup)
+        } else {
+            normalizeBaseUrlOrEmpty(SiteCatalog.DEFAULT_BASE_URL)
+        }
+        val effectiveBackup = if (rawBackup in SiteCatalog.DEPRECATED_URLS) {
+            normalizeBaseUrlOrEmpty(SiteCatalog.DEFAULT_BASE_URL)
+        } else {
+            rawBackup
+        }
+
         UserPreferences(
-            baseUrl = effectiveBase,
+            activeSourceKind = activeKind,
+            primaryBaseUrl = primaryUrl,
+            backupBaseUrl = effectiveBackup,
             readerTheme = ReaderTheme.fromId(prefs[Keys.READER_THEME]),
             fontSizeSp = (prefs[Keys.FONT_SIZE_SP] ?: 19f).coerceIn(14f, 30f),
             lineHeightMultiplier = (prefs[Keys.LINE_HEIGHT] ?: 1.75f).coerceIn(1.35f, 2.3f),
@@ -61,22 +87,60 @@ class UserPreferencesRepository(private val context: Context) {
         )
     }
 
-    suspend fun getBaseUrl(): String {
-        val current = preferencesFlow.first().baseUrl
-        val rawStored = context.dataStore.data.first()[Keys.BASE_URL]
-        if (rawStored != null && normalizeBaseUrl(rawStored) in SiteCatalog.DEPRECATED_URLS) {
-            setBaseUrl(SiteCatalog.DEFAULT_BASE_URL)
-        }
-        return current
+    suspend fun getActiveSourceKind(): SiteSourceKind {
+        return preferencesFlow.first().activeSourceKind
     }
 
-    suspend fun setBaseUrl(rawUrl: String) {
-        val normalized = normalizeBaseUrl(rawUrl)
+    suspend fun setActiveSourceKind(kind: SiteSourceKind) {
+        context.dataStore.edit { it[Keys.ACTIVE_SOURCE_KIND] = kind.id }
+    }
+
+    suspend fun getBaseUrlFor(kind: SiteSourceKind): String {
+        val prefs = preferencesFlow.first()
+        if (kind == SiteSourceKind.BACKUP_LEGACY) {
+            val rawStored = context.dataStore.data.first()[Keys.BASE_URL]
+            if (rawStored != null && normalizeBaseUrlOrEmpty(rawStored) in SiteCatalog.DEPRECATED_URLS) {
+                setBackupBaseUrl(SiteCatalog.DEFAULT_BASE_URL)
+            }
+        }
+        return if (kind == SiteSourceKind.PRIMARY_BRANCH) prefs.primaryBaseUrl else prefs.backupBaseUrl
+    }
+
+    suspend fun setBaseUrlFor(kind: SiteSourceKind, rawUrl: String) {
+        if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+            setPrimaryBaseUrl(rawUrl)
+        } else {
+            setBackupBaseUrl(rawUrl)
+        }
+    }
+
+    suspend fun setPrimaryBaseUrl(rawUrl: String) {
+        val normalized = normalizeBaseUrlOrEmpty(rawUrl)
+        context.dataStore.edit { it[Keys.PRIMARY_BASE_URL] = normalized }
+    }
+
+    suspend fun setBackupBaseUrl(rawUrl: String) {
+        val normalized = normalizeBaseUrlOrEmpty(rawUrl)
         context.dataStore.edit { it[Keys.BASE_URL] = normalized }
     }
 
+    suspend fun getBaseUrl(): String {
+        val prefs = preferencesFlow.first()
+        return getBaseUrlFor(prefs.activeSourceKind)
+    }
+
+    suspend fun setBaseUrl(rawUrl: String) {
+        val kind = getActiveSourceKind()
+        setBaseUrlFor(kind, rawUrl)
+    }
+
     suspend fun resetBaseUrl() {
-        context.dataStore.edit { it[Keys.BASE_URL] = SiteCatalog.DEFAULT_BASE_URL }
+        val kind = getActiveSourceKind()
+        if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+            setPrimaryBaseUrl(SiteCatalog.PRIMARY_BASE_URL)
+        } else {
+            setBackupBaseUrl(SiteCatalog.DEFAULT_BASE_URL)
+        }
     }
 
     suspend fun setReaderTheme(theme: ReaderTheme) {
@@ -120,15 +184,20 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     companion object {
-        fun normalizeBaseUrl(input: String): String {
+        fun normalizeBaseUrlOrEmpty(input: String): String {
             var cleaned = input.trim().trimEnd('/')
-            if (cleaned.isEmpty()) return SiteCatalog.DEFAULT_BASE_URL
+            if (cleaned.isEmpty()) return ""
             if (!cleaned.startsWith("http://", ignoreCase = true) &&
                 !cleaned.startsWith("https://", ignoreCase = true)
             ) {
                 cleaned = "https://$cleaned"
             }
             return cleaned
+        }
+
+        fun normalizeBaseUrl(input: String): String {
+            val normalized = normalizeBaseUrlOrEmpty(input)
+            return normalized.ifEmpty { SiteCatalog.DEFAULT_BASE_URL }
         }
     }
 }

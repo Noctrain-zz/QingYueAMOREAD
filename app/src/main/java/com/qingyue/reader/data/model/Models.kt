@@ -171,9 +171,74 @@ data class MirrorEntry(
     val isAvailable: Boolean
 )
 
+enum class SiteSourceKind(val id: String, val label: String) {
+    PRIMARY_BRANCH("primary", "主书源"),
+    BACKUP_LEGACY("backup", "备用书源");
+
+    companion object {
+        fun fromId(id: String?): SiteSourceKind = entries.firstOrNull { it.id == id }
+            ?: SiteCatalog.DEFAULT_SOURCE_KIND
+    }
+}
+
+object SourceIds {
+    const val PRIMARY_PREFIX = "b1_"
+
+    fun isPrimaryId(id: String): Boolean = id.startsWith(PRIMARY_PREFIX)
+
+    fun kindOf(id: String): SiteSourceKind =
+        if (isPrimaryId(id)) SiteSourceKind.PRIMARY_BRANCH else SiteSourceKind.BACKUP_LEGACY
+
+    fun encodePrimaryBookId(rawBookId: String): String {
+        val clean = rawBookId.trim()
+        return if (clean.isEmpty() || isPrimaryId(clean)) clean else "$PRIMARY_PREFIX$clean"
+    }
+
+    fun decodeRawBookId(bookId: String): String = bookId.removePrefix(PRIMARY_PREFIX)
+
+    fun encodePrimaryChapterId(rawBookId: String, rawChapterId: String): String {
+        val cleanBook = decodeRawBookId(rawBookId).trim()
+        val cleanChapter = rawChapterId.trim()
+        if (cleanBook.isEmpty() || cleanChapter.isEmpty()) return cleanChapter
+        return "$PRIMARY_PREFIX${cleanBook}_$cleanChapter"
+    }
+
+    fun decodePrimaryChapterId(chapterId: String): Pair<String, String>? {
+        if (!isPrimaryId(chapterId)) return null
+        val rest = chapterId.removePrefix(PRIMARY_PREFIX)
+        val sep = rest.indexOf('_')
+        if (sep <= 0 || sep >= rest.lastIndex) return null
+        val rawBookId = rest.substring(0, sep)
+        val rawChapterId = rest.substring(sep + 1)
+        if (rawBookId.isBlank() || rawChapterId.isBlank()) return null
+        return rawBookId to rawChapterId
+    }
+
+    fun bucketOf(rawBookId: String): String {
+        val clean = decodeRawBookId(rawBookId).trim()
+        return ((clean.toLongOrNull() ?: 0L) / 1000L).toString()
+    }
+
+    fun primaryBookPath(rawBookId: String, page: Int = 1): String {
+        val clean = decodeRawBookId(rawBookId).trim()
+        val bucket = bucketOf(clean)
+        return if (page <= 1) "/$bucket/$clean/" else "/$bucket/${clean}_$page/"
+    }
+
+    fun primaryChapterPath(rawBookId: String, rawChapterId: String): String {
+        val cleanBook = decodeRawBookId(rawBookId).trim()
+        val bucket = bucketOf(cleanBook)
+        return "/$bucket/$cleanBook/${rawChapterId.trim()}.html"
+    }
+}
+
 object SiteCatalog {
+    val PRIMARY_BASE_URL: String = BuildConfig.PRIMARY_BASE_URL.trim()
     val DEFAULT_BASE_URL: String = BuildConfig.DEFAULT_BASE_URL.trim()
     val RELEASE_PAGE_URL: String = BuildConfig.RELEASE_PAGE_URL.trim()
+
+    val DEFAULT_SOURCE_KIND: SiteSourceKind
+        get() = if (PRIMARY_BASE_URL.isNotBlank()) SiteSourceKind.PRIMARY_BRANCH else SiteSourceKind.BACKUP_LEGACY
 
     val DEFAULT_MIRRORS: List<String> = BuildConfig.DEFAULT_MIRRORS
         .split(",")
@@ -185,6 +250,25 @@ object SiteCatalog {
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .toSet()
+
+    val primaryCategories = listOf(
+        CategoryOption("", "全部"),
+        CategoryOption("1", "玄幻·奇幻"),
+        CategoryOption("2", "仙侠·武侠"),
+        CategoryOption("3", "都市·言情"),
+        CategoryOption("4", "穿越·历史"),
+        CategoryOption("5", "科幻·灵异"),
+        CategoryOption("6", "藏经阁"),
+        CategoryOption("7", "其他类别")
+    )
+
+    val primarySortOptions = listOf(
+        SortOption("lastupdate", "最近更新"),
+        SortOption("allvisit", "总点击"),
+        SortOption("monthvisit", "月点击"),
+        SortOption("size", "字数"),
+        SortOption("postdate", "最新入库")
+    )
 
     val categories = listOf(
         CategoryOption("", "全部"),
@@ -202,4 +286,13 @@ object SiteCatalog {
         SortOption("3", "最新"),
         SortOption("4", "字数")
     )
+
+    fun categoriesFor(kind: SiteSourceKind): List<CategoryOption> =
+        if (kind == SiteSourceKind.PRIMARY_BRANCH) primaryCategories else categories
+
+    fun sortOptionsFor(kind: SiteSourceKind): List<SortOption> =
+        if (kind == SiteSourceKind.PRIMARY_BRANCH) primarySortOptions else sortOptions
+
+    fun defaultOrderFor(kind: SiteSourceKind): String =
+        if (kind == SiteSourceKind.PRIMARY_BRANCH) "lastupdate" else "0"
 }

@@ -267,8 +267,9 @@ object SiteParser {
     fun parseSearch(html: String, baseUrl: String, currentPage: Int): PagedBooks {
         val doc = Jsoup.parse(html, baseUrl)
         val title = doc.selectFirst("h1.page-title")?.text()?.trim() ?: "搜索结果"
-        val books = doc.select(".mod.block.book-all-list > .bd > ul > li.column-2")
-            .mapNotNull { parseBookListItem(it, baseUrl, isSearchPage = true) }
+        val items = doc.select(".mod.block.book-all-list > .bd > ul > li.column-2")
+            .ifEmpty { doc.select(".mod.block.book-all-list .bd ul > li") }
+        val books = items.mapNotNull { parseBookListItem(it, baseUrl, isSearchPage = true) }
         val pageInfo = parsePagination(doc, baseUrl, currentPage)
         return PagedBooks(
             title = title,
@@ -981,6 +982,7 @@ object SiteParser {
         val coverUrl = li.selectFirst(".left img")?.attr("src")?.takeIf { it.isNotBlank() }?.let {
             resolveAssetUrl(baseUrl, it)
         }
+        val summary = container.selectFirst(".summary, p.intro, .desc")?.text()?.trim().orEmpty()
 
         return BookSummary(
             bookId = bookId,
@@ -988,6 +990,7 @@ object SiteParser {
             author = author,
             authorId = authorId,
             coverUrl = coverUrl,
+            summary = summary,
             latestChapterTitle = latestChapterTitle,
             latestChapterId = latestChapterId,
             wordCount = wordCount,

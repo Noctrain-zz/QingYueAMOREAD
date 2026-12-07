@@ -504,4 +504,60 @@ class SiteParserTest {
         assertEquals("6800字", SiteParser.formatWordCount("6800"))
         assertEquals("3万字", SiteParser.formatWordCount("30000"))
     }
+
+    @Test
+    fun parseShuku_parsesRateRankPaginationAndSearchSummary() {
+        val rankHtml = """
+            <html><body>
+              <div class="mod block book-all-list">
+                <div class="bd"><ul>
+                  <li class="column-2">
+                    <div class="right">
+                      <a class="name" href="/list/5101.html">星海漫游指南</a>
+                      <span>连载中</span>
+                      <p class="update">最新章节：<a href="/view/8801.html">第28章 航路</a></p>
+                      <p class="info">作者：<a href="/writer/12.html">青崖</a><span class="words">字数：128000</span></p>
+                    </div>
+                  </li>
+                </ul></div>
+              </div>
+              <div class="pagelistbox">
+                <span class="indexPage">首页</span><strong>1</strong>
+                <a href="/book/1_17505_2.html">2</a>
+                <a class="nextPage" href="/book/1_17505_2.html">下页</a>
+                <a class="endPage" href="/book/1_17505_584.html">末页</a>
+                <select name="pagelist">
+                  <option value="/book/1_17505_1.html" selected>1</option>
+                  <option value="/book/1_17505_584.html">584</option>
+                </select>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val ranked = SiteParser.parseShuku(rankHtml, baseUrl, 1)
+        assertEquals(1, ranked.books.size)
+        assertEquals("5101", ranked.books.first().bookId)
+        assertEquals(584, ranked.totalPages)
+        assertEquals("$baseUrl/book/1_17505_2.html", ranked.nextPageUrl)
+        assertEquals("$baseUrl/book/1_17505_584.html", ranked.pageUrls[584])
+
+        val searchWithSummaryHtml = """
+            <html><body>
+              <h1 class="page-title">搜索结果</h1>
+              <div class="mod block book-all-list"><div class="bd"><ul>
+                <li>
+                  <div class="right">
+                    <a class="name" href="/list/5102.html">南风知意</a>
+                    <div class="summary">主人公林微在江南古镇经营旧书店的温情故事。</div>
+                    <p class="info">作者：苏晚<span class="words">字数：45000</span></p>
+                  </div>
+                </li>
+              </ul></div></div>
+            </body></html>
+        """.trimIndent()
+
+        val searchPaged = SiteParser.parseSearch(searchWithSummaryHtml, baseUrl, 1)
+        assertEquals(1, searchPaged.books.size)
+        assertEquals("主人公林微在江南古镇经营旧书店的温情故事。", searchPaged.books.first().summary)
+    }
 }

@@ -30,6 +30,7 @@ fun buildConfigString(value: String): String {
 val keystoreProps = loadOptionalProperties("keystore.properties")
 val sourceProps = loadOptionalProperties("source.properties")
 
+val primaryBaseUrl = resolveConfig("QINGYUE_PRIMARY_BASE_URL", sourceProps, "primaryBaseUrl")
 val defaultBaseUrl = resolveConfig("QINGYUE_DEFAULT_BASE_URL", sourceProps, "defaultBaseUrl")
 val releasePageUrl = resolveConfig("QINGYUE_RELEASE_PAGE_URL", sourceProps, "releasePageUrl")
 val defaultMirrors = resolveConfig("QINGYUE_DEFAULT_MIRRORS", sourceProps, "defaultMirrors")
@@ -71,6 +72,7 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        buildConfigField("String", "PRIMARY_BASE_URL", buildConfigString(primaryBaseUrl))
         buildConfigField("String", "DEFAULT_BASE_URL", buildConfigString(defaultBaseUrl))
         buildConfigField("String", "RELEASE_PAGE_URL", buildConfigString(releasePageUrl))
         buildConfigField("String", "DEFAULT_MIRRORS", buildConfigString(defaultMirrors))
