@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.0] - 2026-12-07
+
+### English Summary
+
+#### Added
+- **Dual-Source Primary & Backup Architecture**: Introduced Primary and Backup source modes with isolated source IDs, independent domain settings, quick source switching, and connectivity diagnostics in Settings.
+- **Built-in Manual Web Verification**: Added an interactive in-app WebView verification sheet for protected sites, sharing verified session cookies seamlessly while stripping error-status `Set-Cookie` headers to prevent challenge loops.
+- **Tab State & Scroll Preservation**: Discover, Library, and Search now preserve loaded results and scroll positions across tab switches; rankings support multi-page loading.
+- **Expanded Search & Intro Index**: Search now handles both UTF-8 and GBK endpoints, pairs live results with locally indexed book introductions, and surfaces server search notices clearly.
+
+#### Performance
+- **Concurrent Same-Session WebView Engine**: Upgraded verified-host fetching to concurrent in-page requests with third-party tracker blocking, same-session inline character image loading, background origin warmup, and silent first-chapter prefetching when opening book details.
+
+#### Fixed
+- **Search Input & Submission**: Removed the multi-line search box placeholder, ensured keyboard `Enter` submits cleanly without inserting newlines, and immediately cleared stale results when triggering a new or recent-history search.
+
+### 中文更新摘要
+
+#### 新增功能
+- **双书源主备切换架构**：支持主源与备用源独立域名配置、一键切换、分源 ID 隔离与设置页连通性测速。
+- **内置网页人机验证弹层**：为受网页人机校验保护的站点提供内置手动验证视图，验证通过后与阅读请求共享同会话状态，并防止异常响应头污染本地 Cookie 造成循环跳转。
+- **多栏状态与滚动位置保持**：「发现」「书库」「搜索」切换页面后不再丢失已加载内容与滚动位置，榜单列表支持分页加载。
+- **多编码搜索与简介联合索引**：兼容 UTF-8 / GBK 搜索接口并联合本地简介索引匹配结果，显式提示服务端返回的搜索限制说明。
+
+#### 性能优化
+- **同会话并发抓取与预加载引擎**：将已过验证站点的网页与正文图片字请求统一升级为同会话并发加载（屏蔽无关第三方脚本并支持冷启动预热），进入书籍详情页时同步后台静默预加载第一章正文，显著提升详情打开与上下切章速度。
+
+#### 问题修复
+- **搜索交互与历史搜索体验**：取消搜索框内冗余占位提示词；修复软/硬键盘点击回车写入换行或未触发搜索的问题；点击「最近搜索」词语或发起新搜索时立即重置旧列表并展示加载进度条。
+
+---
+
 ## [1.0.1] - 2026-12-07
 
 ### English Summary
