@@ -49,6 +49,27 @@ interface BookmarkDao {
 }
 
 @Dao
+interface FavoriteAuthorDao {
+    @Query("SELECT * FROM favorite_authors ORDER BY addedAt DESC")
+    fun observeAll(): Flow<List<FavoriteAuthorEntity>>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM favorite_authors WHERE authorKey = :authorKey)")
+    fun observeIsFavorited(authorKey: String): Flow<Boolean>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM favorite_authors WHERE authorKey = :authorKey)")
+    suspend fun isFavorited(authorKey: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: FavoriteAuthorEntity)
+
+    @Query("DELETE FROM favorite_authors WHERE authorKey = :authorKey")
+    suspend fun deleteByKey(authorKey: String)
+
+    @Query("UPDATE favorite_authors SET bookCount = :bookCount WHERE authorKey = :authorKey")
+    suspend fun updateBookCount(authorKey: String, bookCount: Int)
+}
+
+@Dao
 interface ChapterCacheDao {
     @Query("SELECT * FROM chapter_cache WHERE cacheKey = :cacheKey LIMIT 1")
     suspend fun getByKey(cacheKey: String): ChapterCacheEntity?

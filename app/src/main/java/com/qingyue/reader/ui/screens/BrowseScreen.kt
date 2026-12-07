@@ -1,7 +1,15 @@
 package com.qingyue.reader.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,8 +28,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -33,15 +44,26 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -64,14 +86,21 @@ import com.qingyue.reader.ui.components.AppleInsetGroupedCard
 import com.qingyue.reader.ui.components.AppleLoadingView
 import com.qingyue.reader.ui.components.ApplePaginationBar
 import com.qingyue.reader.ui.components.AppleSegmentedControl
+import com.qingyue.reader.ui.components.ChapterSwipeDirection
+import com.qingyue.reader.ui.components.ChapterSwipeOutcome
 import com.qingyue.reader.ui.components.FilterChipPill
+import com.qingyue.reader.ui.components.evaluateChapterSwipe
+import com.qingyue.reader.ui.components.isHorizontalChapterGesture
+import com.qingyue.reader.ui.components.isVerticalScrollGesture
 import com.qingyue.reader.ui.theme.LocalAppleColors
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private data class RankKindOption(
     val id: String,
@@ -589,19 +618,179 @@ fun BrowseScreen(
     }
 
     val activeListState = if (uiState.selectedSegment == 0) libraryListState else rankListState
+    val activeRankOption = rankOptionsForActive.getOrElse(uiState.selectedRankKindIndex) { rankOptionsForActive.first() }
+    val isPagedRankSelected = activeRankOption.order != null
+    val canSwipePage = if (uiState.selectedSegment == 0) {
+        uiState.books.isNotEmpty() && !uiState.isLoadingLibrary && !uiState.isRefreshingLibrary
+    } else {
+        isPagedRankSelected && uiState.rankBooks.isNotEmpty() && !uiState.isLoadingRanks && !uiState.isRefreshingRanks
+    }
+    val activeCurrentPage = if (uiState.selectedSegment == 0) uiState.currentPage else uiState.rankCurrentPage
+    val activeTotalPages = if (uiState.selectedSegment == 0) uiState.totalPages else uiState.rankTotalPages
+    val hasPrevPage = if (uiState.selectedSegment == 0) {
+        uiState.currentPage > 1 || uiState.prevPageUrl != null
+    } else {
+        uiState.rankCurrentPage > 1 || uiState.rankPrevPageUrl != null
+    }
+    val hasNextPage = if (uiState.selectedSegment == 0) {
+        uiState.currentPage < uiState.totalPages || uiState.nextPageUrl != null
+    } else {
+        uiState.rankCurrentPage < uiState.rankTotalPages || uiState.rankNextPageUrl != null
+    }
 
-    PullToRefreshBox(
-        isRefreshing = if (uiState.selectedSegment == 0) uiState.isRefreshingLibrary else uiState.isRefreshingRanks,
-        onRefresh = { browseViewModel.refreshCurrent() },
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    var swipeDragPx by remember { mutableFloatStateOf(0f) }
+    var isHorizontalSwiping by remember { mutableStateOf(false) }
+    var boundaryTip by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(boundaryTip) {
+        if (boundaryTip != null) {
+            delay(1500L)
+            boundaryTip = null
+        }
+    }
+
+    val currentSegmentState = rememberUpdatedState(uiState.selectedSegment)
+    val currentCanSwipeState = rememberUpdatedState(canSwipePage)
+    val currentHasPrevState = rememberUpdatedState(hasPrevPage)
+    val currentHasNextState = rememberUpdatedState(hasNextPage)
+    val currentPageState = rememberUpdatedState(activeCurrentPage)
+
+    val edgeExclusionPx = remember(density) { with(density) { 24.dp.toPx() } }
+    val swipeThresholdPx = remember(density) { with(density) { 76.dp.toPx() } }
+    val swipeHintStartPx = remember(density) { with(density) { 14.dp.toPx() } }
+    val maxVisualShiftPx = remember(density) { with(density) { 26.dp.toPx() } }
+
+    val animatedTranslationX by animateFloatAsState(
+        targetValue = if (isHorizontalSwiping) {
+            (swipeDragPx * 0.24f).coerceIn(-maxVisualShiftPx, maxVisualShiftPx)
+        } else {
+            0f
+        },
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "browseSwipeTranslationX"
+    )
+    val showRightSwipeHint by remember(swipeHintStartPx) {
+        derivedStateOf { isHorizontalSwiping && swipeDragPx > swipeHintStartPx }
+    }
+    val showLeftSwipeHint by remember(swipeHintStartPx) {
+        derivedStateOf { isHorizontalSwiping && swipeDragPx < -swipeHintStartPx }
+    }
+    val swipeReady by remember(swipeThresholdPx) {
+        derivedStateOf { abs(swipeDragPx) >= swipeThresholdPx }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
+            .pointerInput(edgeExclusionPx, swipeThresholdPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val canHandle = currentCanSwipeState.value &&
+                        down.position.x > edgeExclusionPx &&
+                        down.position.x < (size.width - edgeExclusionPx)
+                    if (!canHandle) return@awaitEachGesture
+
+                    val pointerId = down.id
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedHorizontal = false
+                    var reachedThresholdHaptic = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (change.changedToUpIgnoreConsumed()) {
+                            break
+                        }
+
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+
+                        if (!lockedHorizontal) {
+                            if (change.isConsumed || isVerticalScrollGesture(totalDx, totalDy, touchSlop)) {
+                                break
+                            }
+                            if (isHorizontalChapterGesture(totalDx, totalDy, touchSlop)) {
+                                lockedHorizontal = true
+                                isHorizontalSwiping = true
+                                change.consume()
+                            }
+                        } else {
+                            change.consume()
+                            swipeDragPx = totalDx
+                            val crossed = abs(totalDx) >= swipeThresholdPx
+                            if (crossed && !reachedThresholdHaptic) {
+                                reachedThresholdHaptic = true
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } else if (!crossed) {
+                                reachedThresholdHaptic = false
+                            }
+                        }
+                    }
+
+                    if (lockedHorizontal) {
+                        when (
+                            val outcome = evaluateChapterSwipe(
+                                dragOffsetPx = totalDx,
+                                thresholdPx = swipeThresholdPx,
+                                hasPrev = currentHasPrevState.value,
+                                hasNext = currentHasNextState.value
+                            )
+                        ) {
+                            is ChapterSwipeOutcome.Switch -> {
+                                when (outcome.direction) {
+                                    ChapterSwipeDirection.PREV -> {
+                                        val target = (currentPageState.value - 1).coerceAtLeast(1)
+                                        if (currentSegmentState.value == 0) {
+                                            browseViewModel.loadLibraryPage(target)
+                                        } else {
+                                            browseViewModel.loadRankTargetPage(target)
+                                        }
+                                    }
+                                    ChapterSwipeDirection.NEXT -> {
+                                        val target = currentPageState.value + 1
+                                        if (currentSegmentState.value == 0) {
+                                            browseViewModel.loadLibraryPage(target)
+                                        } else {
+                                            browseViewModel.loadRankTargetPage(target)
+                                        }
+                                    }
+                                }
+                            }
+                            is ChapterSwipeOutcome.Boundary -> {
+                                boundaryTip = when (outcome.direction) {
+                                    ChapterSwipeDirection.PREV -> "已是第一页"
+                                    ChapterSwipeDirection.NEXT -> "已是最后一页"
+                                }
+                            }
+                            ChapterSwipeOutcome.None -> Unit
+                        }
+                    }
+
+                    swipeDragPx = 0f
+                    isHorizontalSwiping = false
+                }
+            }
     ) {
-        LazyColumn(
-            state = activeListState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = bottomInsetPadding + 16.dp)
+        PullToRefreshBox(
+            isRefreshing = if (uiState.selectedSegment == 0) uiState.isRefreshingLibrary else uiState.isRefreshingRanks,
+            onRefresh = { browseViewModel.refreshCurrent() },
+            modifier = Modifier.fillMaxSize()
         ) {
+            LazyColumn(
+                state = activeListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = animatedTranslationX
+                    },
+                contentPadding = PaddingValues(bottom = bottomInsetPadding + 16.dp)
+            ) {
             item(key = "browse_header") {
                 Column(
                     modifier = Modifier
@@ -947,6 +1136,124 @@ fun BrowseScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+        AnimatedVisibility(
+            visible = showRightSwipeHint,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 14.dp)
+        ) {
+            BrowseSwipeEdgePill(
+                isPrev = true,
+                ready = swipeReady,
+                hasTarget = hasPrevPage,
+                targetPage = (activeCurrentPage - 1).coerceAtLeast(1),
+                totalPages = activeTotalPages
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showLeftSwipeHint,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 14.dp)
+        ) {
+            BrowseSwipeEdgePill(
+                isPrev = false,
+                ready = swipeReady,
+                hasTarget = hasNextPage,
+                targetPage = activeCurrentPage + 1,
+                totalPages = activeTotalPages
+            )
+        }
+
+        AnimatedVisibility(
+            visible = boundaryTip != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = bottomInsetPadding + 18.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = colors.card,
+                shadowElevation = 6.dp
+            ) {
+                Text(
+                    text = boundaryTip.orEmpty(),
+                    color = colors.primaryText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowseSwipeEdgePill(
+    isPrev: Boolean,
+    ready: Boolean,
+    hasTarget: Boolean,
+    targetPage: Int,
+    totalPages: Int
+) {
+    val colors = LocalAppleColors.current
+    val highlight = ready && hasTarget
+    val pillBg = if (highlight) colors.accent else colors.card
+    val pillFg = if (highlight) Color.White else colors.primaryText
+    val label = when {
+        !hasTarget -> if (isPrev) "已是第一页" else "已是最后一页"
+        ready -> if (isPrev) "松开返回第 $targetPage 页" else "松开进入第 $targetPage 页"
+        else -> if (isPrev) "右滑上一页" else "左滑下一页"
+    }
+    val subLabel = if (hasTarget && totalPages > 1) "$targetPage / $totalPages 页" else null
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = pillBg,
+        shadowElevation = 6.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (isPrev) {
+                    Icons.AutoMirrored.Rounded.ArrowBack
+                } else {
+                    Icons.AutoMirrored.Rounded.ArrowForward
+                },
+                contentDescription = null,
+                tint = pillFg,
+                modifier = Modifier.size(16.dp)
+            )
+            Column {
+                Text(
+                    text = label,
+                    color = pillFg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                if (!subLabel.isNullOrBlank()) {
+                    Text(
+                        text = subLabel,
+                        color = pillFg.copy(alpha = 0.78f),
+                        fontSize = 11.sp,
+                        maxLines = 1
+                    )
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.qingyue.reader.data.repository
 import com.qingyue.reader.data.local.AppDatabase
 import com.qingyue.reader.data.local.BookmarkEntity
 import com.qingyue.reader.data.local.ChapterCacheEntity
+import com.qingyue.reader.data.local.FavoriteAuthorEntity
 import com.qingyue.reader.data.local.ParagraphSerializer
 import com.qingyue.reader.data.local.ReadingHistoryEntity
 import com.qingyue.reader.data.local.UserPreferencesRepository
@@ -58,6 +59,7 @@ class BookRepository(
     private val historyDao = db.readingHistoryDao()
     private val bookmarkDao = db.bookmarkDao()
     private val cacheDao = db.chapterCacheDao()
+    private val favoriteAuthorDao = db.favoriteAuthorDao()
     private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val memoryCacheLock = Any()
@@ -86,6 +88,17 @@ class BookRepository(
         private const val CACHE_KEY_PREFIX = "v2|"
         private const val MAX_MEMORY_CHAPTERS = 12
         private const val MAX_INTRO_INDEX_SIZE = 600
+
+        fun buildAuthorKey(
+            sourceKind: SiteSourceKind,
+            authorId: String?,
+            authorName: String
+        ): String {
+            val cleanId = authorId?.trim().orEmpty()
+            val cleanName = authorName.trim().lowercase()
+            val identity = if (cleanId.isNotEmpty()) "id:$cleanId" else "name:$cleanName"
+            return "${sourceKind.id}|$identity"
+        }
     }
 
     init {
@@ -1005,6 +1018,47 @@ class BookRepository(
             return true
         }
     }
+
+    fun observeFavoriteAuthors(): Flow<List<FavoriteAuthorEntity>> = favoriteAuthorDao.observeAll()
+
+    fun observeIsAuthorFavorited(authorKey: String): Flow<Boolean> =
+        favoriteAuthorDao.observeIsFavorited(authorKey)
+
+    suspend fun toggleFavoriteAuthor(
+        sourceKind: SiteSourceKind,
+        authorId: String?,
+        authorName: String,
+        bookCount: Int
+    ): Boolean {
+        val cleanId = authorId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanName = authorName.trim()
+        if (cleanId == null && cleanName.isEmpty()) return false
+        val key = buildAuthorKey(sourceKind, cleanId, cleanName)
+        return if (favoriteAuthorDao.isFavorited(key)) {
+            favoriteAuthorDao.deleteByKey(key)
+            false
+        } else {
+            favoriteAuthorDao.upsert(
+                FavoriteAuthorEntity(
+                    authorKey = key,
+                    sourceKind = sourceKind.id,
+                    authorId = cleanId,
+                    authorName = cleanName.ifEmpty { "作者 $cleanId" },
+                    bookCount = bookCount.coerceAtLeast(0),
+                    addedAt = System.currentTimeMillis()
+                )
+            )
+            true
+        }
+    }
+
+    suspend fun syncFavoriteAuthorBookCount(authorKey: String, bookCount: Int) {
+        if (bookCount > 0 && favoriteAuthorDao.isFavorited(authorKey)) {
+            favoriteAuthorDao.updateBookCount(authorKey, bookCount)
+        }
+    }
+
+    suspend fun removeFavoriteAuthor(authorKey: String) = favoriteAuthorDao.deleteByKey(authorKey)
 
     suspend fun deleteHistory(bookId: String) = historyDao.deleteByBookId(bookId)
 

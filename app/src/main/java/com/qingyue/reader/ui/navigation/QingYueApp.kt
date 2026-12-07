@@ -255,7 +255,8 @@ fun QingYueApp(
                                 Routes.reader(item.bookId, item.lastChapterId, restore = true)
                             )
                         },
-                        onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) }
+                        onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
+                        onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) }
                     )
                 }
 

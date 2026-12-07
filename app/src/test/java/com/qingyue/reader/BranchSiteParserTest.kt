@@ -5,8 +5,10 @@ import com.qingyue.reader.data.model.SiteSourceKind
 import com.qingyue.reader.data.model.SourceIds
 import com.qingyue.reader.data.remote.BranchSiteParser
 import com.qingyue.reader.data.remote.SiteClient
+import com.qingyue.reader.data.repository.BookRepository
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -321,5 +323,19 @@ class BranchSiteParserTest {
 
         val normalHtml = "<div class=\"mod book-all-list\"><div class=\"bd\"><ul><li><a class=\"name\" href=\"/5/5593/\">星辰远航</a></li></ul></div></div>"
         assertNull(BranchSiteParser.extractSearchNotice(normalHtml))
+    }
+
+    @Test
+    fun buildAuthorKey_normalizesNameAndIsolatesSources() {
+        val primaryA = BookRepository.buildAuthorKey(SiteSourceKind.PRIMARY_BRANCH, null, "  Alice  ")
+        val primaryB = BookRepository.buildAuthorKey(SiteSourceKind.PRIMARY_BRANCH, " ", "alice")
+        assertEquals("primary|name:alice", primaryA)
+        assertEquals(primaryA, primaryB)
+
+        val backupById = BookRepository.buildAuthorKey(SiteSourceKind.BACKUP_LEGACY, " 42 ", "Alice")
+        val backupByName = BookRepository.buildAuthorKey(SiteSourceKind.BACKUP_LEGACY, null, "Alice")
+        assertEquals("backup|id:42", backupById)
+        assertNotEquals(primaryA, backupByName)
+        assertNotEquals(backupById, backupByName)
     }
 }

@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
@@ -47,6 +49,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingyue.reader.data.local.ReadingHistoryEntity
+import com.qingyue.reader.data.model.SiteSourceKind
 import com.qingyue.reader.data.remote.SiteParser
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleBookCover
@@ -64,12 +67,14 @@ fun HistoryScreen(
     repository: BookRepository,
     bottomInsetPadding: Dp,
     onContinueReading: (ReadingHistoryEntity) -> Unit,
-    onOpenBook: (String) -> Unit
+    onOpenBook: (String) -> Unit,
+    onOpenAuthor: (authorId: String?, authorName: String) -> Unit
 ) {
     val colors = LocalAppleColors.current
     val scope = rememberCoroutineScope()
     val historyList by repository.observeHistory().collectAsState(initial = emptyList())
     val bookmarks by repository.observeBookmarks().collectAsState(initial = emptyList())
+    val favoriteAuthors by repository.observeFavoriteAuthors().collectAsState(initial = emptyList())
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近阅读, 1: 收藏
     var showClearDialog by remember { mutableStateOf(false) }
@@ -129,7 +134,7 @@ fun HistoryScreen(
             }
             Spacer(modifier = Modifier.height(10.dp))
             AppleSegmentedControl(
-                options = listOf("最近阅读 (${historyList.size})", "收藏 (${bookmarks.size})"),
+                options = listOf("最近阅读 (${historyList.size})", "收藏 (${bookmarks.size + favoriteAuthors.size})"),
                 selectedIndex = selectedTab,
                 onSelected = { selectedTab = it },
                 modifier = Modifier
@@ -254,7 +259,7 @@ fun HistoryScreen(
                 }
             }
         } else {
-            if (bookmarks.isEmpty()) {
+            if (bookmarks.isEmpty() && favoriteAuthors.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
@@ -265,7 +270,7 @@ fun HistoryScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "暂无收藏书籍，可在详情页或阅读时点击收藏",
+                            text = "暂无收藏书籍或作者，可在详情页、阅读时或作者作品集点击收藏",
                             color = colors.secondaryText,
                             fontSize = 14.sp
                         )
@@ -280,78 +285,182 @@ fun HistoryScreen(
                         bottom = bottomInsetPadding + 20.dp
                     )
                 ) {
-                    item {
-                        AppleInsetGroupedCard {
-                            bookmarks.forEachIndexed { idx, bm ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onOpenBook(bm.bookId) }
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    AppleBookCover(
-                                        bookId = bm.bookId,
-                                        title = bm.title,
-                                        author = bm.author,
-                                        coverUrl = bm.coverUrl,
+                    if (favoriteAuthors.isNotEmpty()) {
+                        item(key = "fav_authors_header") {
+                            Text(
+                                text = "收藏作者 (${favoriteAuthors.size})",
+                                color = colors.secondaryText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                            )
+                        }
+                        item(key = "fav_authors_card") {
+                            AppleInsetGroupedCard {
+                                favoriteAuthors.forEachIndexed { idx, fa ->
+                                    val sourceLabel = SiteSourceKind.fromId(fa.sourceKind).label
+                                    val subText = if (fa.bookCount > 0) {
+                                        "已收录 ${fa.bookCount} 部作品 · $sourceLabel"
+                                    } else {
+                                        "点击查看作者全部作品 · $sourceLabel"
+                                    }
+                                    Row(
                                         modifier = Modifier
-                                            .width(50.dp)
-                                            .height(68.dp),
-                                        cornerRadius = 7.dp
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = bm.title,
-                                            color = colors.primaryText,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (bm.author.isNotBlank()) {
+                                            .fillMaxWidth()
+                                            .clickable { onOpenAuthor(fa.authorId, fa.authorName) }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.pillFill),
+                                            contentAlignment = Alignment.Center
+                                        ) {
                                             Text(
-                                                text = bm.author,
-                                                color = colors.secondaryText,
-                                                fontSize = 12.sp
+                                                text = fa.authorName.trim().take(1).ifEmpty { "作" },
+                                                color = colors.accent,
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.Bold
                                             )
                                         }
-                                        if (bm.intro.isNotBlank()) {
-                                            Spacer(modifier = Modifier.height(3.dp))
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = bm.intro,
-                                                color = colors.tertiaryText,
+                                                text = fa.authorName,
+                                                color = colors.primaryText,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = subText,
+                                                color = colors.secondaryText,
                                                 fontSize = 12.sp,
-                                                maxLines = 2,
+                                                maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            scope.launch {
-                                                repository.toggleBookmark(
-                                                    bm.bookId,
-                                                    bm.title,
-                                                    bm.author,
-                                                    bm.category,
-                                                    bm.coverUrl,
-                                                    bm.intro
-                                                )
-                                            }
-                                        }
-                                    ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "取消收藏",
+                                            imageVector = Icons.Rounded.ChevronRight,
+                                            contentDescription = null,
                                             tint = colors.tertiaryText,
                                             modifier = Modifier.size(18.dp)
                                         )
+                                        IconButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    repository.removeFavoriteAuthor(fa.authorKey)
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "取消收藏作者",
+                                                tint = colors.tertiaryText,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    if (idx < favoriteAuthors.lastIndex) {
+                                        AppleDivider(indent = 68.dp)
                                     }
                                 }
-                                if (idx < bookmarks.lastIndex) {
-                                    AppleDivider(indent = 76.dp)
+                            }
+                        }
+                    }
+
+                    if (bookmarks.isNotEmpty()) {
+                        if (favoriteAuthors.isNotEmpty()) {
+                            item(key = "fav_books_spacer") {
+                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                        }
+                        item(key = "fav_books_header") {
+                            Text(
+                                text = "收藏书籍 (${bookmarks.size})",
+                                color = colors.secondaryText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                            )
+                        }
+                        item(key = "fav_books_card") {
+                            AppleInsetGroupedCard {
+                                bookmarks.forEachIndexed { idx, bm ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onOpenBook(bm.bookId) }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        AppleBookCover(
+                                            bookId = bm.bookId,
+                                            title = bm.title,
+                                            author = bm.author,
+                                            coverUrl = bm.coverUrl,
+                                            modifier = Modifier
+                                                .width(50.dp)
+                                                .height(68.dp),
+                                            cornerRadius = 7.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = bm.title,
+                                                color = colors.primaryText,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (bm.author.isNotBlank()) {
+                                                Text(
+                                                    text = bm.author,
+                                                    color = colors.secondaryText,
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                            if (bm.intro.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(3.dp))
+                                                Text(
+                                                    text = bm.intro,
+                                                    color = colors.tertiaryText,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    repository.toggleBookmark(
+                                                        bm.bookId,
+                                                        bm.title,
+                                                        bm.author,
+                                                        bm.category,
+                                                        bm.coverUrl,
+                                                        bm.intro
+                                                    )
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "取消收藏",
+                                                tint = colors.tertiaryText,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    if (idx < bookmarks.lastIndex) {
+                                        AppleDivider(indent = 76.dp)
+                                    }
                                 }
                             }
                         }

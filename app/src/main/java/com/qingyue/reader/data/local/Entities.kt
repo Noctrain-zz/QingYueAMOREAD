@@ -31,6 +31,16 @@ data class BookmarkEntity(
     val addedAt: Long
 )
 
+@Entity(tableName = "favorite_authors")
+data class FavoriteAuthorEntity(
+    @PrimaryKey val authorKey: String,
+    val sourceKind: String,
+    val authorId: String?,
+    val authorName: String,
+    val bookCount: Int,
+    val addedAt: Long
+)
+
 @Entity(tableName = "chapter_cache")
 data class ChapterCacheEntity(
     @PrimaryKey val cacheKey: String,

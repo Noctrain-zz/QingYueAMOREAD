@@ -1,6 +1,8 @@
 package com.qingyue.reader.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -10,12 +12,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,12 +38,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingyue.reader.data.local.UserPreferences
 import com.qingyue.reader.data.model.PagedBooks
+import com.qingyue.reader.data.model.SiteSourceKind
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
@@ -63,6 +71,39 @@ fun AuthorBooksScreen(
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isChallengeError by remember { mutableStateOf(false) }
+
+    val resolvedKind = if (!authorId.isNullOrBlank()) {
+        SiteSourceKind.BACKUP_LEGACY
+    } else {
+        prefs.activeSourceKind
+    }
+    val effectiveAuthorName = authorName.trim().ifBlank {
+        pagedBooks?.title?.removeSuffix("作品集")?.trim().orEmpty()
+    }
+    val canFavorite = effectiveAuthorName.isNotBlank() || !authorId.isNullOrBlank()
+    val authorKey = remember(resolvedKind, authorId, effectiveAuthorName) {
+        BookRepository.buildAuthorKey(resolvedKind, authorId, effectiveAuthorName)
+    }
+    val isFavorited by repository.observeIsAuthorFavorited(authorKey).collectAsState(initial = false)
+
+    fun toggleAuthorFavorite() {
+        if (!canFavorite) return
+        scope.launch {
+            repository.toggleFavoriteAuthor(
+                sourceKind = resolvedKind,
+                authorId = authorId,
+                authorName = effectiveAuthorName,
+                bookCount = pagedBooks?.books?.size ?: 0
+            )
+        }
+    }
+
+    LaunchedEffect(pagedBooks, authorKey, isFavorited) {
+        val count = pagedBooks?.books?.size ?: 0
+        if (isFavorited && count > 0) {
+            repository.syncFavoriteAuthorBookCount(authorKey, count)
+        }
+    }
 
     fun loadAuthor() {
         scope.launch {
@@ -124,7 +165,17 @@ fun AuthorBooksScreen(
                     .weight(1f)
                     .padding(horizontal = 6.dp)
             )
-            Spacer(modifier = Modifier.width(12.dp))
+            if (canFavorite) {
+                IconButton(onClick = { toggleAuthorFavorite() }) {
+                    Icon(
+                        imageVector = if (isFavorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        contentDescription = if (isFavorited) "取消收藏作者" else "收藏作者",
+                        tint = if (isFavorited) colors.accent else colors.secondaryText
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.width(12.dp))
+            }
         }
 
         when {
@@ -161,12 +212,46 @@ fun AuthorBooksScreen(
                             style = MaterialTheme.typography.headlineSmall,
                             color = colors.primaryText
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "共收录 ${data.books.size} 部作品",
-                            color = colors.secondaryText,
-                            fontSize = 13.sp
-                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "共收录 ${data.books.size} 部作品",
+                                color = colors.secondaryText,
+                                fontSize = 13.sp
+                            )
+                            if (canFavorite) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isFavorited) colors.accent.copy(alpha = 0.14f) else colors.pillFill,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { toggleAuthorFavorite() }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isFavorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = null,
+                                            tint = if (isFavorited) colors.accent else colors.secondaryText,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = if (isFavorited) "已收藏作者" else "收藏作者",
+                                            color = if (isFavorited) colors.accent else colors.primaryText,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Spacer(modifier = Modifier.height(12.dp))
                     }
 
