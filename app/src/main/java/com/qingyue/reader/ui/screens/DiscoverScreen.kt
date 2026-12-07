@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -33,10 +34,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,8 +48,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qingyue.reader.data.model.BookSummary
 import com.qingyue.reader.data.model.HomeData
+import com.qingyue.reader.data.model.SiteCatalog
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.remote.SiteParser
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleBookCover
@@ -56,13 +65,108 @@ import com.qingyue.reader.ui.components.AppleErrorView
 import com.qingyue.reader.ui.components.AppleInsetGroupedCard
 import com.qingyue.reader.ui.components.AppleLoadingView
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class DiscoverUiState(
+    val homeData: HomeData? = null,
+    val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
+    val errorMessage: String? = null,
+    val isChallengeError: Boolean = false,
+    val loadedSourceKind: SiteSourceKind? = null,
+    val loadedBaseUrl: String? = null
+)
+
+class DiscoverViewModel(private val repository: BookRepository) : ViewModel() {
+    private val _uiState = MutableStateFlow(DiscoverUiState())
+    val uiState: StateFlow<DiscoverUiState> = _uiState.asStateFlow()
+
+    private var loadJob: Job? = null
+
+    fun ensureLoaded(sourceKind: SiteSourceKind, currentBaseUrl: String) {
+        val state = _uiState.value
+        if (state.homeData != null &&
+            state.loadedSourceKind == sourceKind &&
+            state.loadedBaseUrl == currentBaseUrl
+        ) {
+            return
+        }
+        val sourceChanged = state.loadedSourceKind != null && state.loadedSourceKind != sourceKind
+        loadHome(sourceKind = sourceKind, currentBaseUrl = currentBaseUrl, refresh = false, clearExisting = sourceChanged)
+    }
+
+    fun refresh(sourceKind: SiteSourceKind, currentBaseUrl: String) {
+        loadHome(sourceKind = sourceKind, currentBaseUrl = currentBaseUrl, refresh = true, clearExisting = false)
+    }
+
+    private fun loadHome(
+        sourceKind: SiteSourceKind,
+        currentBaseUrl: String,
+        refresh: Boolean,
+        clearExisting: Boolean
+    ) {
+        loadJob?.cancel()
+        _uiState.update { state ->
+            val retainedHome = if (clearExisting) null else state.homeData
+            state.copy(
+                homeData = retainedHome,
+                isLoading = if (refresh) false else retainedHome == null,
+                isRefreshing = refresh,
+                errorMessage = null,
+                isChallengeError = false
+            )
+        }
+        loadJob = viewModelScope.launch {
+            runCatching { repository.getHome() }
+                .onSuccess { home ->
+                    _uiState.update {
+                        it.copy(
+                            homeData = home,
+                            isLoading = false,
+                            isRefreshing = false,
+                            errorMessage = null,
+                            isChallengeError = false,
+                            loadedSourceKind = sourceKind,
+                            loadedBaseUrl = currentBaseUrl
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isRefreshing = false,
+                            isChallengeError = err is SiteClient.ChallengeRequiredException ||
+                                err.message?.contains("人机验证") == true,
+                            errorMessage = err.message ?: "网络连接失败，请检查域名设置"
+                        )
+                    }
+                }
+        }
+    }
+
+    companion object {
+        fun factory(repository: BookRepository): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return DiscoverViewModel(repository) as T
+                }
+            }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiscoverScreen(
     repository: BookRepository,
     bottomInsetPadding: Dp,
+    scrollToTopSignal: Int = 0,
     onOpenSearch: () -> Unit,
     onOpenBook: (String) -> Unit,
     onOpenAuthor: (authorId: String?, authorName: String) -> Unit,
@@ -70,26 +174,38 @@ fun DiscoverScreen(
     onOpenSettings: () -> Unit
 ) {
     val colors = LocalAppleColors.current
-    val scope = rememberCoroutineScope()
-    var homeData by remember { mutableStateOf<HomeData?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var isRefreshing by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val discoverViewModel: DiscoverViewModel = viewModel(
+        factory = remember(repository) { DiscoverViewModel.factory(repository) }
+    )
+    val uiState by discoverViewModel.uiState.collectAsState()
+    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = null)
+    val verificationVersion by repository.verificationVersion.collectAsState()
+    val listState = rememberLazyListState()
+    var lastHandledScrollTopSignal by rememberSaveable { mutableIntStateOf(scrollToTopSignal) }
+    var lastHandledVerifyVersion by rememberSaveable { mutableIntStateOf(verificationVersion) }
 
-    fun loadHome(refresh: Boolean = false) {
-        scope.launch {
-            if (refresh) isRefreshing = true else if (homeData == null) isLoading = true
-            errorMessage = null
-            runCatching { repository.getHome() }
-                .onSuccess { homeData = it }
-                .onFailure { errorMessage = it.message ?: "网络连接失败，请检查域名设置" }
-            isLoading = false
-            isRefreshing = false
+    val activeKind = prefs?.activeSourceKind
+    val activeBaseUrl = prefs?.baseUrl
+    LaunchedEffect(activeKind, activeBaseUrl) {
+        if (activeKind != null && activeBaseUrl != null) {
+            discoverViewModel.ensureLoaded(activeKind, activeBaseUrl)
         }
     }
 
-    LaunchedEffect(Unit) {
-        loadHome(refresh = false)
+    LaunchedEffect(verificationVersion) {
+        if (verificationVersion != lastHandledVerifyVersion) {
+            lastHandledVerifyVersion = verificationVersion
+            if (activeKind != null && activeBaseUrl != null && uiState.homeData == null) {
+                discoverViewModel.refresh(activeKind, activeBaseUrl)
+            }
+        }
+    }
+
+    LaunchedEffect(scrollToTopSignal) {
+        if (scrollToTopSignal != lastHandledScrollTopSignal) {
+            lastHandledScrollTopSignal = scrollToTopSignal
+            listState.animateScrollToItem(0)
+        }
     }
 
     Column(
@@ -97,21 +213,31 @@ fun DiscoverScreen(
             .fillMaxSize()
             .background(colors.background)
     ) {
+        val resolvedKind = activeKind ?: SiteCatalog.DEFAULT_SOURCE_KIND
         when {
-            isLoading && homeData == null -> AppleLoadingView("正在连接书城...")
-            errorMessage != null && homeData == null -> AppleErrorView(
-                errorMessage = errorMessage!!,
-                onRetry = { loadHome(refresh = false) },
-                onOpenSettings = onOpenSettings
+            uiState.isLoading && uiState.homeData == null -> AppleLoadingView("正在连接书城...")
+            uiState.errorMessage != null && uiState.homeData == null -> AppleErrorView(
+                errorMessage = uiState.errorMessage!!,
+                onRetry = { discoverViewModel.refresh(resolvedKind, activeBaseUrl.orEmpty()) },
+                onOpenSettings = onOpenSettings,
+                verifyActionLabel = if (uiState.isChallengeError || uiState.errorMessage?.contains("人机验证") == true) {
+                    "打开网页验证"
+                } else {
+                    null
+                },
+                onVerifyAction = {
+                    repository.requestManualVerification(activeBaseUrl.orEmpty())
+                }
             )
             else -> {
-                val data = homeData ?: return@Column
+                val data = uiState.homeData ?: return@Column
                 PullToRefreshBox(
-                    isRefreshing = isRefreshing,
-                    onRefresh = { loadHome(refresh = true) },
+                    isRefreshing = uiState.isRefreshing,
+                    onRefresh = { discoverViewModel.refresh(resolvedKind, activeBaseUrl.orEmpty()) },
                     modifier = Modifier.fillMaxSize()
                 ) {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = bottomInsetPadding + 20.dp)
                     ) {
@@ -128,7 +254,7 @@ fun DiscoverScreen(
                                     style = MaterialTheme.typography.displaySmall,
                                     color = colors.primaryText
                                 )
-                                IconButton(onClick = { loadHome(refresh = true) }) {
+                                IconButton(onClick = { discoverViewModel.refresh(resolvedKind, activeBaseUrl.orEmpty()) }) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
                                         contentDescription = "刷新",
@@ -161,7 +287,7 @@ fun DiscoverScreen(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "搜索书名或作者...",
+                                        text = "搜索书名、作者或简介...",
                                         color = colors.secondaryText,
                                         fontSize = 15.sp
                                     )
@@ -175,20 +301,32 @@ fun DiscoverScreen(
                                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                val quickCats = listOf(
-                                    "8" to "其他精选",
-                                    "2" to "都市言情",
-                                    "3" to "仙侠武侠",
-                                    "4" to "玄幻奇幻",
-                                    "1" to "穿越历史"
-                                )
+                                val quickCats = if (resolvedKind == SiteSourceKind.PRIMARY_BRANCH) {
+                                    listOf(
+                                        "1" to "玄幻奇幻",
+                                        "2" to "仙侠武侠",
+                                        "3" to "都市言情",
+                                        "4" to "穿越历史",
+                                        "5" to "科幻灵异",
+                                        "6" to "藏经阁"
+                                    )
+                                } else {
+                                    listOf(
+                                        "8" to "其他精选",
+                                        "2" to "都市言情",
+                                        "3" to "仙侠武侠",
+                                        "4" to "玄幻奇幻",
+                                        "1" to "穿越历史"
+                                    )
+                                }
+                                val defaultOrder = SiteCatalog.defaultOrderFor(resolvedKind)
                                 items(quickCats) { (catId, label) ->
                                     Surface(
                                         shape = CircleShape,
                                         color = colors.card,
                                         modifier = Modifier
                                             .clip(CircleShape)
-                                            .clickable { onOpenBrowseCategory(catId, "0") }
+                                            .clickable { onOpenBrowseCategory(catId, defaultOrder) }
                                     ) {
                                         Text(
                                             text = label,
@@ -335,7 +473,12 @@ fun DiscoverScreen(
                                     title = "人气推荐",
                                     subtitle = "书友热读短篇与连载",
                                     actionLabel = "更多与翻页 ›",
-                                    onActionClick = { onOpenBrowseCategory("", "2") }
+                                    onActionClick = {
+                                        onOpenBrowseCategory(
+                                            "",
+                                            if (resolvedKind == SiteSourceKind.PRIMARY_BRANCH) "monthvisit" else "2"
+                                        )
+                                    }
                                 )
                             }
                             item {
@@ -366,7 +509,9 @@ fun DiscoverScreen(
                                     title = "最近更新",
                                     subtitle = "实时同步最新章节",
                                     actionLabel = "全部更新翻页 ›",
-                                    onActionClick = { onOpenBrowseCategory("", "0") }
+                                    onActionClick = {
+                                        onOpenBrowseCategory("", SiteCatalog.defaultOrderFor(resolvedKind))
+                                    }
                                 )
                             }
                             item {
@@ -506,7 +651,8 @@ private fun CompactBookRow(
 fun UpdateBookRow(
     book: BookSummary,
     onClick: () -> Unit,
-    onAuthorClick: ((authorId: String?, authorName: String) -> Unit)? = null
+    onAuthorClick: ((authorId: String?, authorName: String) -> Unit)? = null,
+    showSummary: Boolean = false
 ) {
     val colors = LocalAppleColors.current
     Column(
@@ -545,6 +691,17 @@ fun UpdateBookRow(
                 color = colors.secondaryText,
                 fontSize = 13.sp,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (showSummary && book.summary.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = book.summary,
+                color = colors.secondaryText,
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }

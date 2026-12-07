@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,9 +40,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,20 +49,168 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qingyue.reader.data.model.BookSummary
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleErrorView
 import com.qingyue.reader.ui.components.AppleLoadingView
 import com.qingyue.reader.ui.components.ApplePaginationBar
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class SearchUiState(
+    val query: String = "",
+    val submittedQuery: String = "",
+    val results: List<BookSummary> = emptyList(),
+    val currentPage: Int = 1,
+    val totalPages: Int = 1,
+    val prevPageUrl: String? = null,
+    val nextPageUrl: String? = null,
+    val pageUrls: Map<Int, String> = emptyMap(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+    val isChallengeError: Boolean = false,
+    val loadedSourceKind: SiteSourceKind? = null,
+    val scrollResetVersion: Int = 0
+)
+
+class SearchViewModel(private val repository: BookRepository) : ViewModel() {
+    private val _uiState = MutableStateFlow(SearchUiState())
+    val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
+
+    private var searchJob: Job? = null
+
+    fun syncSourceKind(kind: SiteSourceKind) {
+        val prev = _uiState.value.loadedSourceKind
+        if (prev != null && prev != kind) {
+            searchJob?.cancel()
+            _uiState.update {
+                SearchUiState(loadedSourceKind = kind, scrollResetVersion = it.scrollResetVersion)
+            }
+        } else if (prev == null) {
+            _uiState.update { it.copy(loadedSourceKind = kind) }
+        }
+    }
+
+    fun onQueryChange(value: String) {
+        _uiState.update { it.copy(query = value) }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        _uiState.update {
+            SearchUiState(
+                loadedSourceKind = it.loadedSourceKind,
+                scrollResetVersion = it.scrollResetVersion
+            )
+        }
+    }
+
+    fun clearRecentSearches() {
+        viewModelScope.launch {
+            repository.preferences.clearRecentSearches()
+        }
+    }
+
+    fun resolveTargetPageUrl(targetPage: Int): String? {
+        val state = _uiState.value
+        state.pageUrls[targetPage]?.let { return it }
+        if (targetPage == state.currentPage + 1 && state.nextPageUrl != null) return state.nextPageUrl
+        if (targetPage == state.currentPage - 1 && state.prevPageUrl != null) return state.prevPageUrl
+        val sample = state.nextPageUrl ?: state.prevPageUrl ?: state.pageUrls.values.firstOrNull() ?: return null
+        if (sample.contains("pageno=")) {
+            return sample.replace(Regex("pageno=\\d+"), "pageno=$targetPage")
+        }
+        val replaced = sample.replace(Regex("_\\d+\\.html(?:[?#].*)?$"), "_$targetPage.html")
+        return if (replaced != sample) replaced else null
+    }
+
+    fun search(keyword: String, page: Int = 1, explicitUrl: String? = null) {
+        val trimmed = keyword.trim()
+        if (trimmed.isEmpty()) return
+
+        searchJob?.cancel()
+        val isNewQueryOrFirstPage = page <= 1 || trimmed != _uiState.value.submittedQuery
+        _uiState.update {
+            it.copy(
+                query = trimmed,
+                submittedQuery = trimmed,
+                results = if (isNewQueryOrFirstPage) emptyList() else it.results,
+                currentPage = if (isNewQueryOrFirstPage) 1 else it.currentPage,
+                totalPages = if (isNewQueryOrFirstPage) 1 else it.totalPages,
+                prevPageUrl = if (isNewQueryOrFirstPage) null else it.prevPageUrl,
+                nextPageUrl = if (isNewQueryOrFirstPage) null else it.nextPageUrl,
+                pageUrls = if (isNewQueryOrFirstPage) emptyMap() else it.pageUrls,
+                isLoading = true,
+                errorMessage = null,
+                isChallengeError = false
+            )
+        }
+
+        searchJob = viewModelScope.launch {
+            runCatching {
+                repository.search(trimmed, page, explicitUrl)
+            }.onSuccess { paged ->
+                _uiState.update {
+                    it.copy(
+                        results = paged.books,
+                        currentPage = paged.currentPage,
+                        totalPages = paged.totalPages,
+                        prevPageUrl = paged.prevPageUrl,
+                        nextPageUrl = paged.nextPageUrl,
+                        pageUrls = paged.pageUrls,
+                        isLoading = false,
+                        errorMessage = null,
+                        isChallengeError = false,
+                        scrollResetVersion = it.scrollResetVersion + 1
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        isChallengeError = err is SiteClient.ChallengeRequiredException ||
+                            err.message?.contains("人机验证") == true,
+                        errorMessage = err.message ?: "搜索失败"
+                    )
+                }
+            }
+        }
+    }
+
+    companion object {
+        fun factory(repository: BookRepository): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return SearchViewModel(repository) as T
+                }
+            }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -73,66 +221,54 @@ fun SearchScreen(
     onOpenAuthor: (authorId: String?, authorName: String) -> Unit
 ) {
     val colors = LocalAppleColors.current
-    val scope = rememberCoroutineScope()
+    val searchViewModel: SearchViewModel = viewModel(
+        factory = remember(repository) { SearchViewModel.factory(repository) }
+    )
+    val uiState by searchViewModel.uiState.collectAsState()
     val prefs by repository.preferences.preferencesFlow.collectAsState(initial = null)
+    val verificationVersion by repository.verificationVersion.collectAsState()
     val recentSearches = prefs?.recentSearches.orEmpty()
 
-    var query by remember { mutableStateOf("") }
-    var submittedQuery by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<BookSummary>>(emptyList()) }
-    var currentPage by remember { mutableIntStateOf(1) }
-    var totalPages by remember { mutableIntStateOf(1) }
-    var prevPageUrl by remember { mutableStateOf<String?>(null) }
-    var nextPageUrl by remember { mutableStateOf<String?>(null) }
-    var pageUrls by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
-    var isLoading by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
     val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
+    var lastHandledResetVersion by rememberSaveable { mutableIntStateOf(uiState.scrollResetVersion) }
+    var lastHandledVerifyVersion by rememberSaveable { mutableIntStateOf(verificationVersion) }
 
-    fun resolveTargetPageUrl(targetPage: Int): String? {
-        pageUrls[targetPage]?.let { return it }
-        if (targetPage == currentPage + 1 && nextPageUrl != null) return nextPageUrl
-        if (targetPage == currentPage - 1 && prevPageUrl != null) return prevPageUrl
-        val sample = nextPageUrl ?: prevPageUrl ?: pageUrls.values.firstOrNull() ?: return null
-        if (sample.contains("pageno=")) {
-            return sample.replace(Regex("pageno=\\d+"), "pageno=$targetPage")
-        }
-        val replaced = sample.replace(Regex("_\\d+\\.html(?:[?#].*)?$"), "_$targetPage.html")
-        return if (replaced != sample) replaced else null
-    }
-
-    fun runSearch(keyword: String, page: Int = 1, explicitUrl: String? = null) {
-        val trimmed = keyword.trim()
-        if (trimmed.isEmpty()) return
-        query = trimmed
-        submittedQuery = trimmed
+    fun submitSearch(keyword: String, page: Int = 1, explicitUrl: String? = null) {
+        val clean = keyword.replace("\r", "").replace("\n", "").trim()
+        if (clean.isEmpty()) return
         keyboard?.hide()
+        focusManager.clearFocus()
+        searchViewModel.search(clean, page, explicitUrl)
+    }
 
-        scope.launch {
-            isLoading = true
-            errorMessage = null
-            runCatching {
-                repository.search(trimmed, page, explicitUrl)
-            }.onSuccess { paged ->
-                results = paged.books
-                currentPage = paged.currentPage
-                totalPages = paged.totalPages
-                prevPageUrl = paged.prevPageUrl
-                nextPageUrl = paged.nextPageUrl
-                pageUrls = paged.pageUrls
-                listState.scrollToItem(0)
-            }.onFailure {
-                errorMessage = it.message ?: "搜索失败"
+    LaunchedEffect(prefs?.activeSourceKind) {
+        prefs?.activeSourceKind?.let { searchViewModel.syncSourceKind(it) }
+    }
+
+    LaunchedEffect(verificationVersion) {
+        if (verificationVersion != lastHandledVerifyVersion) {
+            lastHandledVerifyVersion = verificationVersion
+            if (uiState.errorMessage != null && uiState.submittedQuery.isNotBlank()) {
+                submitSearch(uiState.submittedQuery, uiState.currentPage, null)
             }
-            isLoading = false
         }
     }
 
+    // Only auto-focus empty search input on fresh entry; preserve view & avoid popping keyboard on back return
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        if (uiState.query.isEmpty() && uiState.submittedQuery.isEmpty()) {
+            focusRequester.requestFocus()
+        }
+    }
+
+    LaunchedEffect(uiState.scrollResetVersion) {
+        if (uiState.scrollResetVersion != lastHandledResetVersion) {
+            lastHandledResetVersion = uiState.scrollResetVersion
+            listState.scrollToItem(0)
+        }
     }
 
     Column(
@@ -176,16 +312,16 @@ fun SearchScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) {
-                            Text(
-                                text = "输入书名或作者关键词",
-                                color = colors.secondaryText,
-                                fontSize = 15.sp
-                            )
-                        }
                         BasicTextField(
-                            value = query,
-                            onValueChange = { query = it },
+                            value = uiState.query,
+                            onValueChange = { incoming ->
+                                val hasNewline = incoming.contains('\n') || incoming.contains('\r')
+                                val sanitized = incoming.replace("\r", "").replace("\n", "")
+                                searchViewModel.onQueryChange(sanitized)
+                                if (hasNewline && sanitized.isNotBlank()) {
+                                    submitSearch(sanitized, 1)
+                                }
+                            },
                             singleLine = true,
                             textStyle = TextStyle(
                                 color = colors.primaryText,
@@ -193,13 +329,28 @@ fun SearchScreen(
                             ),
                             cursorBrush = SolidColor(colors.accent),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(onSearch = { runSearch(query, 1) }),
+                            keyboardActions = KeyboardActions(
+                                onSearch = { submitSearch(uiState.query, 1) },
+                                onDone = { submitSearch(uiState.query, 1) },
+                                onGo = { submitSearch(uiState.query, 1) },
+                                onSend = { submitSearch(uiState.query, 1) }
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(focusRequester)
+                                .onPreviewKeyEvent { event ->
+                                    if (event.key == Key.Enter || event.key == Key.NumPadEnter) {
+                                        if (event.type == KeyEventType.KeyUp) {
+                                            submitSearch(uiState.query, 1)
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
                         )
                     }
-                    if (query.isNotEmpty()) {
+                    if (uiState.query.isNotEmpty()) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "清空",
@@ -207,18 +358,13 @@ fun SearchScreen(
                             modifier = Modifier
                                 .size(18.dp)
                                 .clip(CircleShape)
-                                .clickable {
-                                    query = ""
-                                    submittedQuery = ""
-                                    results = emptyList()
-                                    errorMessage = null
-                                }
+                                .clickable { searchViewModel.clearSearch() }
                         )
                     }
                 }
             }
 
-            TextButton(onClick = { runSearch(query, 1) }) {
+            TextButton(onClick = { submitSearch(uiState.query, 1) }) {
                 Text(
                     text = "搜索",
                     color = colors.accentBlue,
@@ -229,7 +375,7 @@ fun SearchScreen(
         }
 
         when {
-            submittedQuery.isEmpty() -> {
+            uiState.submittedQuery.isEmpty() -> {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -247,11 +393,7 @@ fun SearchScreen(
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            IconButton(
-                                onClick = {
-                                    scope.launch { repository.preferences.clearRecentSearches() }
-                                }
-                            ) {
+                            IconButton(onClick = { searchViewModel.clearRecentSearches() }) {
                                 Icon(
                                     imageVector = Icons.Rounded.DeleteOutline,
                                     contentDescription = "清除历史",
@@ -271,7 +413,7 @@ fun SearchScreen(
                                     color = colors.card,
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .clickable { runSearch(term, 1) }
+                                        .clickable { submitSearch(term, 1) }
                                 ) {
                                     Text(
                                         text = term,
@@ -288,7 +430,7 @@ fun SearchScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "支持书名或作者关键词检索（自动兼容 UTF-8 / GBK）",
+                                text = "支持书名、作者与已收录简介关键词检索（自动兼容 UTF-8 / GBK）",
                                 color = colors.secondaryText,
                                 fontSize = 14.sp
                             )
@@ -296,38 +438,57 @@ fun SearchScreen(
                     }
                 }
             }
-            isLoading && results.isEmpty() -> AppleLoadingView("正在检索 “$submittedQuery”...")
-            errorMessage != null && results.isEmpty() -> AppleErrorView(
-                errorMessage = errorMessage!!,
-                onRetry = { runSearch(submittedQuery, currentPage, null) }
+            uiState.isLoading && uiState.results.isEmpty() -> AppleLoadingView("正在检索 “${uiState.submittedQuery}”...")
+            uiState.errorMessage != null && uiState.results.isEmpty() -> AppleErrorView(
+                errorMessage = uiState.errorMessage!!,
+                onRetry = { submitSearch(uiState.submittedQuery, uiState.currentPage, null) },
+                verifyActionLabel = if (uiState.isChallengeError || uiState.errorMessage?.contains("人机验证") == true) {
+                    "打开网页验证"
+                } else {
+                    null
+                },
+                onVerifyAction = {
+                    repository.requestManualVerification(prefs?.baseUrl.orEmpty())
+                }
             )
-            results.isEmpty() -> {
+            uiState.results.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "未找到与 “$submittedQuery” 相关的书籍",
+                        text = "未找到与 “${uiState.submittedQuery}” 相关的书籍",
                         color = colors.secondaryText,
                         fontSize = 15.sp
                     )
                 }
             }
             else -> {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp)
-                ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (uiState.isLoading && uiState.results.isNotEmpty()) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp),
+                            color = colors.accent,
+                            trackColor = colors.separator.copy(alpha = 0.4f)
+                        )
+                    }
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp)
+                    ) {
                     item {
                         Text(
-                            text = "找到相关作品 · 第 $currentPage/$totalPages 页",
+                            text = "找到相关作品 · 第 ${uiState.currentPage}/${uiState.totalPages} 页",
                             color = colors.secondaryText,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(bottom = 10.dp)
                         )
                     }
-                    itemsIndexed(results, key = { idx, b -> "${currentPage}_${b.bookId}_$idx" }) { idx, book ->
+                    itemsIndexed(uiState.results, key = { idx, b -> "${uiState.currentPage}_${b.bookId}_$idx" }) { idx, book ->
                         val shape = when {
-                            results.size == 1 -> RoundedCornerShape(14.dp)
+                            uiState.results.size == 1 -> RoundedCornerShape(14.dp)
                             idx == 0 -> RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
-                            idx == results.lastIndex -> RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
+                            idx == uiState.results.lastIndex -> RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
                             else -> RoundedCornerShape(0.dp)
                         }
                         Surface(
@@ -339,37 +500,51 @@ fun SearchScreen(
                                 UpdateBookRow(
                                     book = book,
                                     onClick = { onOpenBook(book.bookId) },
-                                    onAuthorClick = { aId, aName -> onOpenAuthor(aId, aName) }
+                                    onAuthorClick = { aId, aName -> onOpenAuthor(aId, aName) },
+                                    showSummary = true
                                 )
-                                if (idx < results.lastIndex) {
+                                if (idx < uiState.results.lastIndex) {
                                     AppleDivider(indent = 16.dp)
                                 }
                             }
                         }
                     }
 
-                    if (totalPages > 1 || nextPageUrl != null || prevPageUrl != null) {
+                    if (uiState.totalPages > 1 || uiState.nextPageUrl != null || uiState.prevPageUrl != null) {
                         item {
                             ApplePaginationBar(
-                                currentPage = currentPage,
-                                totalPages = totalPages,
-                                hasPrev = currentPage > 1 || prevPageUrl != null,
-                                hasNext = currentPage < totalPages || nextPageUrl != null,
-                                isLoading = isLoading,
+                                currentPage = uiState.currentPage,
+                                totalPages = uiState.totalPages,
+                                hasPrev = uiState.currentPage > 1 || uiState.prevPageUrl != null,
+                                hasNext = uiState.currentPage < uiState.totalPages || uiState.nextPageUrl != null,
+                                isLoading = uiState.isLoading,
                                 onPrev = {
-                                    val target = (currentPage - 1).coerceAtLeast(1)
-                                    runSearch(submittedQuery, target, resolveTargetPageUrl(target))
+                                    val target = (uiState.currentPage - 1).coerceAtLeast(1)
+                                    submitSearch(
+                                        uiState.submittedQuery,
+                                        target,
+                                        searchViewModel.resolveTargetPageUrl(target)
+                                    )
                                 },
                                 onNext = {
-                                    val target = currentPage + 1
-                                    runSearch(submittedQuery, target, resolveTargetPageUrl(target))
+                                    val target = uiState.currentPage + 1
+                                    submitSearch(
+                                        uiState.submittedQuery,
+                                        target,
+                                        searchViewModel.resolveTargetPageUrl(target)
+                                    )
                                 },
                                 onJumpToPage = { target ->
-                                    runSearch(submittedQuery, target, resolveTargetPageUrl(target))
+                                    submitSearch(
+                                        uiState.submittedQuery,
+                                        target,
+                                        searchViewModel.resolveTargetPageUrl(target)
+                                    )
                                 }
                             )
                         }
                     }
+                }
                 }
             }
         }

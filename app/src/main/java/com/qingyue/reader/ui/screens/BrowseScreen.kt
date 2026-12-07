@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -28,15 +29,14 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,9 +47,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qingyue.reader.data.model.BookSummary
-import com.qingyue.reader.data.model.RankBoard
+import com.qingyue.reader.data.model.RankItem
 import com.qingyue.reader.data.model.SiteCatalog
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.remote.SiteClient
+import com.qingyue.reader.data.remote.SiteParser
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleErrorView
@@ -59,7 +66,444 @@ import com.qingyue.reader.ui.components.ApplePaginationBar
 import com.qingyue.reader.ui.components.AppleSegmentedControl
 import com.qingyue.reader.ui.components.FilterChipPill
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+private data class RankKindOption(
+    val id: String,
+    val label: String,
+    val order: String?
+)
+
+private val PrimaryRankKindOptions = listOf(
+    RankKindOption("allvisit", "总点击榜", "allvisit"),
+    RankKindOption("monthvisit", "月点击榜", "monthvisit"),
+    RankKindOption("postdate", "新书榜", "postdate"),
+    RankKindOption("size", "字数榜", "size"),
+    RankKindOption("lastupdate", "最近更新", "lastupdate")
+)
+
+private val BackupRankKindOptions = listOf(
+    RankKindOption("total_pop", "总人气榜", "1"),
+    RankKindOption("month_pop", "月人气榜", "2"),
+    RankKindOption("new_books", "新书榜", "3"),
+    RankKindOption("word_count", "字数榜", "4"),
+    RankKindOption("recommend", "推荐榜", null)
+)
+
+private fun rankKindOptionsFor(kind: SiteSourceKind): List<RankKindOption> =
+    if (kind == SiteSourceKind.PRIMARY_BRANCH) PrimaryRankKindOptions else BackupRankKindOptions
+
+data class BrowseUiState(
+    val activeSourceKind: SiteSourceKind = SiteCatalog.DEFAULT_SOURCE_KIND,
+    val loadedBaseUrl: String = "",
+    val selectedSegment: Int = 0, // 0: 分类书库, 1: 排行榜
+    val selectedCategoryId: String = "",
+    val selectedOrder: String = SiteCatalog.defaultOrderFor(SiteCatalog.DEFAULT_SOURCE_KIND),
+    val finishedOnly: Boolean = false,
+    val books: List<BookSummary> = emptyList(),
+    val currentPage: Int = 1,
+    val totalPages: Int = 1,
+    val prevPageUrl: String? = null,
+    val nextPageUrl: String? = null,
+    val pageUrls: Map<Int, String> = emptyMap(),
+    val isLoadingLibrary: Boolean = true,
+    val isRefreshingLibrary: Boolean = false,
+    val libraryError: String? = null,
+    val libraryIsChallengeError: Boolean = false,
+    val libraryScrollResetVersion: Int = 0,
+    val hasLoadedLibraryOnce: Boolean = false,
+    val lastAppliedNavVersion: Int = -1,
+    // Ranking state
+    val selectedRankKindIndex: Int = 0,
+    val rankBooks: List<BookSummary> = emptyList(),
+    val rankCurrentPage: Int = 1,
+    val rankTotalPages: Int = 1,
+    val rankPageSize: Int = 20,
+    val rankPrevPageUrl: String? = null,
+    val rankNextPageUrl: String? = null,
+    val rankPageUrls: Map<Int, String> = emptyMap(),
+    val recommendItems: List<RankItem> = emptyList(),
+    val isLoadingRanks: Boolean = false,
+    val isRefreshingRanks: Boolean = false,
+    val rankError: String? = null,
+    val rankIsChallengeError: Boolean = false,
+    val rankScrollResetVersion: Int = 0,
+    val hasLoadedRanksOnce: Boolean = false
+)
+
+private fun resolvePagedUrl(
+    targetPage: Int,
+    currentPage: Int,
+    prevPageUrl: String?,
+    nextPageUrl: String?,
+    pageUrls: Map<Int, String>
+): String? {
+    pageUrls[targetPage]?.let { return it }
+    if (targetPage == currentPage + 1 && nextPageUrl != null) return nextPageUrl
+    if (targetPage == currentPage - 1 && prevPageUrl != null) return prevPageUrl
+    val sample = nextPageUrl ?: prevPageUrl ?: pageUrls.values.firstOrNull() ?: return null
+    if (sample.contains("pageno=")) {
+        return sample.replace(Regex("pageno=\\d+"), "pageno=$targetPage")
+    }
+    if (sample.contains("/shuku/", ignoreCase = true)) {
+        val shukuReplaced = sample.replace(Regex("-\\d+\\.html(?:[?#].*)?$"), "-$targetPage.html")
+        if (shukuReplaced != sample) return shukuReplaced
+    }
+    val replaced = sample.replace(Regex("_\\d+\\.html(?:[?#].*)?$"), "_$targetPage.html")
+    return if (replaced != sample) replaced else null
+}
+
+class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
+    private val _uiState = MutableStateFlow(BrowseUiState())
+    val uiState: StateFlow<BrowseUiState> = _uiState.asStateFlow()
+
+    private var libraryJob: Job? = null
+    private var rankJob: Job? = null
+
+    fun syncExternalNav(
+        sourceKind: SiteSourceKind,
+        baseUrl: String,
+        initialCategoryId: String,
+        initialOrder: String,
+        browseNavVersion: Int
+    ) {
+        val state = _uiState.value
+        val sourceChanged = state.hasLoadedLibraryOnce &&
+            (state.activeSourceKind != sourceKind || state.loadedBaseUrl != baseUrl)
+        val navChanged = browseNavVersion != state.lastAppliedNavVersion
+        if (!sourceChanged && !navChanged && state.hasLoadedLibraryOnce) {
+            return
+        }
+        val shouldSwitchToLibrary = browseNavVersion > 0 && navChanged
+        val validOrders = SiteCatalog.sortOptionsFor(sourceKind).map { it.order }.toSet()
+        val resolvedOrder = when {
+            navChanged && initialOrder in validOrders -> initialOrder
+            sourceChanged -> SiteCatalog.defaultOrderFor(sourceKind)
+            state.selectedOrder in validOrders -> state.selectedOrder
+            else -> SiteCatalog.defaultOrderFor(sourceKind)
+        }
+        val validCats = SiteCatalog.categoriesFor(sourceKind).map { it.id }.toSet()
+        val resolvedCat = when {
+            navChanged && initialCategoryId in validCats -> initialCategoryId
+            sourceChanged -> ""
+            state.selectedCategoryId in validCats -> state.selectedCategoryId
+            else -> ""
+        }
+
+        _uiState.update {
+            it.copy(
+                activeSourceKind = sourceKind,
+                loadedBaseUrl = baseUrl,
+                selectedSegment = if (shouldSwitchToLibrary) 0 else it.selectedSegment,
+                selectedCategoryId = resolvedCat,
+                selectedOrder = resolvedOrder,
+                finishedOnly = if (shouldSwitchToLibrary || sourceChanged) false else it.finishedOnly,
+                books = if (sourceChanged) emptyList() else it.books,
+                rankBooks = if (sourceChanged) emptyList() else it.rankBooks,
+                recommendItems = if (sourceChanged) emptyList() else it.recommendItems,
+                selectedRankKindIndex = if (sourceChanged) 0 else it.selectedRankKindIndex,
+                hasLoadedRanksOnce = if (sourceChanged) false else it.hasLoadedRanksOnce,
+                lastAppliedNavVersion = browseNavVersion,
+                hasLoadedLibraryOnce = true
+            )
+        }
+        loadLibrary(page = 1, explicitUrl = null, isPullRefresh = false)
+        if (sourceChanged && _uiState.value.selectedSegment == 1) {
+            loadRankPage(rankKindIdx = 0, page = 1)
+        }
+    }
+
+    fun selectSegment(segment: Int) {
+        val current = _uiState.value
+        if (current.selectedSegment == segment) return
+        _uiState.update { it.copy(selectedSegment = segment) }
+        if (segment == 1 && !current.hasLoadedRanksOnce && !current.isLoadingRanks) {
+            loadRankPage(current.selectedRankKindIndex, page = 1)
+        }
+    }
+
+    fun selectCategory(categoryId: String) {
+        val current = _uiState.value
+        if (current.selectedCategoryId == categoryId && current.books.isNotEmpty()) return
+        _uiState.update { it.copy(selectedCategoryId = categoryId) }
+        loadLibrary(page = 1, explicitUrl = null)
+    }
+
+    fun selectOrder(order: String) {
+        val current = _uiState.value
+        if (current.selectedOrder == order && current.books.isNotEmpty()) return
+        _uiState.update { it.copy(selectedOrder = order) }
+        loadLibrary(page = 1, explicitUrl = null)
+    }
+
+    fun toggleFinishedOnly() {
+        _uiState.update { it.copy(finishedOnly = !it.finishedOnly) }
+        loadLibrary(page = 1, explicitUrl = null)
+    }
+
+    fun loadLibraryPage(targetPage: Int) {
+        val state = _uiState.value
+        val url = resolvePagedUrl(
+            targetPage = targetPage,
+            currentPage = state.currentPage,
+            prevPageUrl = state.prevPageUrl,
+            nextPageUrl = state.nextPageUrl,
+            pageUrls = state.pageUrls
+        )
+        loadLibrary(page = targetPage, explicitUrl = url)
+    }
+
+    fun refreshCurrent() {
+        val state = _uiState.value
+        if (state.selectedSegment == 0) {
+            val url = resolvePagedUrl(
+                targetPage = state.currentPage,
+                currentPage = state.currentPage,
+                prevPageUrl = state.prevPageUrl,
+                nextPageUrl = state.nextPageUrl,
+                pageUrls = state.pageUrls
+            )
+            loadLibrary(page = state.currentPage, explicitUrl = url, isPullRefresh = true)
+        } else {
+            val rankOptions = rankKindOptionsFor(state.activeSourceKind)
+            val url = if (rankOptions.getOrNull(state.selectedRankKindIndex)?.order != null) {
+                resolvePagedUrl(
+                    targetPage = state.rankCurrentPage,
+                    currentPage = state.rankCurrentPage,
+                    prevPageUrl = state.rankPrevPageUrl,
+                    nextPageUrl = state.rankNextPageUrl,
+                    pageUrls = state.rankPageUrls
+                )
+            } else {
+                null
+            }
+            loadRankPage(
+                rankKindIdx = state.selectedRankKindIndex,
+                page = state.rankCurrentPage,
+                explicitUrl = url,
+                isPullRefresh = true
+            )
+        }
+    }
+
+    fun selectRankKind(idx: Int) {
+        val current = _uiState.value
+        if (current.selectedRankKindIndex == idx &&
+            (current.rankBooks.isNotEmpty() || current.recommendItems.isNotEmpty())
+        ) {
+            return
+        }
+        _uiState.update {
+            it.copy(
+                selectedRankKindIndex = idx,
+                rankBooks = emptyList(),
+                recommendItems = emptyList(),
+                rankCurrentPage = 1,
+                rankTotalPages = 1,
+                rankPrevPageUrl = null,
+                rankNextPageUrl = null,
+                rankPageUrls = emptyMap(),
+                rankError = null
+            )
+        }
+        loadRankPage(rankKindIdx = idx, page = 1)
+    }
+
+    fun loadRankTargetPage(targetPage: Int) {
+        val state = _uiState.value
+        val url = resolvePagedUrl(
+            targetPage = targetPage,
+            currentPage = state.rankCurrentPage,
+            prevPageUrl = state.rankPrevPageUrl,
+            nextPageUrl = state.rankNextPageUrl,
+            pageUrls = state.rankPageUrls
+        )
+        loadRankPage(
+            rankKindIdx = state.selectedRankKindIndex,
+            page = targetPage,
+            explicitUrl = url
+        )
+    }
+
+    fun retryRanks() {
+        val state = _uiState.value
+        val rankOptions = rankKindOptionsFor(state.activeSourceKind)
+        val url = if (rankOptions.getOrNull(state.selectedRankKindIndex)?.order != null && state.rankCurrentPage > 1) {
+            resolvePagedUrl(
+                targetPage = state.rankCurrentPage,
+                currentPage = state.rankCurrentPage,
+                prevPageUrl = state.rankPrevPageUrl,
+                nextPageUrl = state.rankNextPageUrl,
+                pageUrls = state.rankPageUrls
+            )
+        } else {
+            null
+        }
+        loadRankPage(state.selectedRankKindIndex, state.rankCurrentPage, url)
+    }
+
+    private fun loadLibrary(page: Int, explicitUrl: String? = null, isPullRefresh: Boolean = false) {
+        libraryJob?.cancel()
+        val snapshot = _uiState.value
+        _uiState.update {
+            it.copy(
+                isLoadingLibrary = !isPullRefresh,
+                isRefreshingLibrary = isPullRefresh,
+                libraryError = null,
+                libraryIsChallengeError = false
+            )
+        }
+        libraryJob = viewModelScope.launch {
+            runCatching {
+                repository.getShuku(
+                    categoryId = snapshot.selectedCategoryId,
+                    order = snapshot.selectedOrder,
+                    finishedOnly = snapshot.finishedOnly,
+                    page = page,
+                    explicitUrl = explicitUrl
+                )
+            }.onSuccess { paged ->
+                _uiState.update {
+                    it.copy(
+                        books = paged.books,
+                        currentPage = paged.currentPage,
+                        totalPages = paged.totalPages,
+                        prevPageUrl = paged.prevPageUrl,
+                        nextPageUrl = paged.nextPageUrl,
+                        pageUrls = paged.pageUrls,
+                        isLoadingLibrary = false,
+                        isRefreshingLibrary = false,
+                        libraryError = null,
+                        libraryIsChallengeError = false,
+                        hasLoadedLibraryOnce = true,
+                        libraryScrollResetVersion = if (isPullRefresh) it.libraryScrollResetVersion else it.libraryScrollResetVersion + 1
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingLibrary = false,
+                        isRefreshingLibrary = false,
+                        libraryIsChallengeError = err is SiteClient.ChallengeRequiredException ||
+                            err.message?.contains("人机验证") == true,
+                        libraryError = err.message ?: "加载书库失败"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun loadRankPage(
+        rankKindIdx: Int,
+        page: Int,
+        explicitUrl: String? = null,
+        isPullRefresh: Boolean = false
+    ) {
+        rankJob?.cancel()
+        val rankOptions = rankKindOptionsFor(_uiState.value.activeSourceKind)
+        val option = rankOptions.getOrElse(rankKindIdx) { rankOptions.first() }
+        _uiState.update {
+            it.copy(
+                isLoadingRanks = !isPullRefresh,
+                isRefreshingRanks = isPullRefresh,
+                rankError = null,
+                rankIsChallengeError = false,
+                hasLoadedRanksOnce = true
+            )
+        }
+        rankJob = viewModelScope.launch {
+            if (option.order != null) {
+                runCatching {
+                    repository.getShuku(
+                        categoryId = "",
+                        order = option.order,
+                        finishedOnly = false,
+                        page = page,
+                        explicitUrl = explicitUrl
+                    )
+                }.onSuccess { paged ->
+                    _uiState.update {
+                        it.copy(
+                            rankBooks = paged.books,
+                            rankCurrentPage = paged.currentPage,
+                            rankTotalPages = paged.totalPages,
+                            rankPageSize = if (paged.currentPage == 1 && paged.books.isNotEmpty()) {
+                                paged.books.size
+                            } else {
+                                it.rankPageSize
+                            },
+                            rankPrevPageUrl = paged.prevPageUrl,
+                            rankNextPageUrl = paged.nextPageUrl,
+                            rankPageUrls = paged.pageUrls,
+                            isLoadingRanks = false,
+                            isRefreshingRanks = false,
+                            rankError = null,
+                            rankIsChallengeError = false,
+                            rankScrollResetVersion = if (isPullRefresh) it.rankScrollResetVersion else it.rankScrollResetVersion + 1
+                        )
+                    }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingRanks = false,
+                            isRefreshingRanks = false,
+                            rankIsChallengeError = err is SiteClient.ChallengeRequiredException ||
+                                err.message?.contains("人机验证") == true,
+                            rankError = err.message ?: "加载排行榜失败"
+                        )
+                    }
+                }
+            } else {
+                runCatching { repository.getTopRanks() }
+                    .onSuccess { boards ->
+                        val allTabs = boards.flatMap { it.tabs }
+                        val recTab = allTabs.firstOrNull { it.title.contains("推荐") }
+                            ?: allTabs.firstOrNull { it.items.isNotEmpty() }
+                        _uiState.update {
+                            it.copy(
+                                recommendItems = recTab?.items.orEmpty(),
+                                rankCurrentPage = 1,
+                                rankTotalPages = 1,
+                                rankPrevPageUrl = null,
+                                rankNextPageUrl = null,
+                                rankPageUrls = emptyMap(),
+                                isLoadingRanks = false,
+                                isRefreshingRanks = false,
+                                rankError = null,
+                                rankIsChallengeError = false,
+                                rankScrollResetVersion = if (isPullRefresh) it.rankScrollResetVersion else it.rankScrollResetVersion + 1
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update {
+                            it.copy(
+                                isLoadingRanks = false,
+                                isRefreshingRanks = false,
+                                rankIsChallengeError = err is SiteClient.ChallengeRequiredException ||
+                                    err.message?.contains("人机验证") == true,
+                                rankError = err.message ?: "加载排行榜失败"
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    companion object {
+        fun factory(repository: BookRepository): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return BrowseViewModel(repository) as T
+                }
+            }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,132 +519,89 @@ fun BrowseScreen(
     onOpenSettings: () -> Unit
 ) {
     val colors = LocalAppleColors.current
-    val scope = rememberCoroutineScope()
+    val browseViewModel: BrowseViewModel = viewModel(
+        factory = remember(repository) { BrowseViewModel.factory(repository) }
+    )
+    val uiState by browseViewModel.uiState.collectAsState()
+    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = null)
+    val verificationVersion by repository.verificationVersion.collectAsState()
 
-    var selectedSegment by remember { mutableIntStateOf(0) } // 0: 分类书库, 1: 排行榜
-    var selectedCategoryId by remember(browseNavVersion) { mutableStateOf(initialCategoryId) }
-    var selectedOrder by remember(browseNavVersion) { mutableStateOf(initialOrder) }
-    var finishedOnly by remember { mutableStateOf(false) }
-
-    var books by remember { mutableStateOf<List<BookSummary>>(emptyList()) }
-    var currentPage by remember { mutableIntStateOf(1) }
-    var totalPages by remember { mutableIntStateOf(1) }
-    var prevPageUrl by remember { mutableStateOf<String?>(null) }
-    var nextPageUrl by remember { mutableStateOf<String?>(null) }
-    var pageUrls by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
-    var isLoadingLibrary by remember { mutableStateOf(true) }
-    var isRefreshingLibrary by remember { mutableStateOf(false) }
-    var libraryError by remember { mutableStateOf<String?>(null) }
-
-    var rankBoards by remember { mutableStateOf<List<RankBoard>>(emptyList()) }
-    var selectedBoardIndex by remember { mutableIntStateOf(0) }
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
-    var isLoadingRanks by remember { mutableStateOf(false) }
-    var isRefreshingRanks by remember { mutableStateOf(false) }
-    var rankError by remember { mutableStateOf<String?>(null) }
-
-    val listState = rememberLazyListState()
+    val libraryListState = rememberLazyListState()
+    val rankListState = rememberLazyListState()
     val categoryRowState = rememberLazyListState()
 
-    LaunchedEffect(scrollToTopSignal) {
-        if (scrollToTopSignal > 0) {
-            listState.animateScrollToItem(0)
+    var lastHandledLibraryReset by rememberSaveable { mutableIntStateOf(uiState.libraryScrollResetVersion) }
+    var lastHandledRankReset by rememberSaveable { mutableIntStateOf(uiState.rankScrollResetVersion) }
+    var lastHandledScrollTopSignal by rememberSaveable { mutableIntStateOf(scrollToTopSignal) }
+    var lastHandledVerifyVersion by rememberSaveable { mutableIntStateOf(verificationVersion) }
+
+    val activeKind = prefs?.activeSourceKind
+    val activeBaseUrl = prefs?.baseUrl
+    val categoriesForActive = SiteCatalog.categoriesFor(uiState.activeSourceKind)
+    val sortOptionsForActive = SiteCatalog.sortOptionsFor(uiState.activeSourceKind)
+    val rankOptionsForActive = rankKindOptionsFor(uiState.activeSourceKind)
+
+    LaunchedEffect(activeKind, activeBaseUrl, initialCategoryId, initialOrder, browseNavVersion) {
+        if (activeKind != null && activeBaseUrl != null) {
+            browseViewModel.syncExternalNav(activeKind, activeBaseUrl, initialCategoryId, initialOrder, browseNavVersion)
         }
     }
 
-    fun resolveTargetPageUrl(targetPage: Int): String? {
-        pageUrls[targetPage]?.let { return it }
-        if (targetPage == currentPage + 1 && nextPageUrl != null) return nextPageUrl
-        if (targetPage == currentPage - 1 && prevPageUrl != null) return prevPageUrl
-        val sample = nextPageUrl ?: prevPageUrl ?: pageUrls.values.firstOrNull() ?: return null
-        if (sample.contains("pageno=")) {
-            return sample.replace(Regex("pageno=\\d+"), "pageno=$targetPage")
-        }
-        val replaced = sample.replace(Regex("_\\d+\\.html(?:[?#].*)?$"), "_$targetPage.html")
-        return if (replaced != sample) replaced else null
-    }
-
-    fun loadLibrary(page: Int, explicitUrl: String? = null, isPullRefresh: Boolean = false) {
-        scope.launch {
-            if (isPullRefresh) isRefreshingLibrary = true else isLoadingLibrary = true
-            libraryError = null
-            runCatching {
-                repository.getShuku(
-                    categoryId = selectedCategoryId,
-                    order = selectedOrder,
-                    finishedOnly = finishedOnly,
-                    page = page,
-                    explicitUrl = explicitUrl
-                )
-            }.onSuccess { paged ->
-                books = paged.books
-                currentPage = paged.currentPage
-                totalPages = paged.totalPages
-                prevPageUrl = paged.prevPageUrl
-                nextPageUrl = paged.nextPageUrl
-                pageUrls = paged.pageUrls
-                listState.scrollToItem(0)
-            }.onFailure {
-                libraryError = it.message ?: "加载书库失败"
+    LaunchedEffect(verificationVersion) {
+        if (verificationVersion != lastHandledVerifyVersion) {
+            lastHandledVerifyVersion = verificationVersion
+            if (uiState.libraryError != null || (uiState.selectedSegment == 1 && uiState.rankError != null)) {
+                browseViewModel.refreshCurrent()
             }
-            isLoadingLibrary = false
-            isRefreshingLibrary = false
         }
     }
 
-    fun loadRanks(isPullRefresh: Boolean = false) {
-        scope.launch {
-            if (isPullRefresh) isRefreshingRanks = true else isLoadingRanks = true
-            rankError = null
-            runCatching { repository.getTopRanks() }
-                .onSuccess {
-                    rankBoards = it
-                    if (!isPullRefresh) {
-                        selectedBoardIndex = 0
-                        selectedTabIndex = 0
-                    }
-                }
-                .onFailure { rankError = it.message ?: "加载排行榜失败" }
-            isLoadingRanks = false
-            isRefreshingRanks = false
-        }
-    }
-
-    LaunchedEffect(selectedCategoryId, selectedOrder, finishedOnly, browseNavVersion) {
-        selectedSegment = 0
-        val catIdx = SiteCatalog.categories.indexOfFirst { it.id == selectedCategoryId }
+    LaunchedEffect(uiState.selectedCategoryId, categoriesForActive) {
+        val catIdx = categoriesForActive.indexOfFirst { it.id == uiState.selectedCategoryId }
         if (catIdx >= 0) {
             categoryRowState.animateScrollToItem(catIdx)
         }
-        loadLibrary(1, null)
     }
 
-    LaunchedEffect(selectedSegment) {
-        listState.scrollToItem(0)
-        if (selectedSegment == 1 && rankBoards.isEmpty() && !isLoadingRanks) {
-            loadRanks()
+    LaunchedEffect(uiState.libraryScrollResetVersion) {
+        if (uiState.libraryScrollResetVersion != lastHandledLibraryReset) {
+            lastHandledLibraryReset = uiState.libraryScrollResetVersion
+            libraryListState.scrollToItem(0)
         }
     }
 
-    PullToRefreshBox(
-        isRefreshing = if (selectedSegment == 0) isRefreshingLibrary else isRefreshingRanks,
-        onRefresh = {
-            if (selectedSegment == 0) {
-                loadLibrary(currentPage, resolveTargetPageUrl(currentPage), isPullRefresh = true)
+    LaunchedEffect(uiState.rankScrollResetVersion) {
+        if (uiState.rankScrollResetVersion != lastHandledRankReset) {
+            lastHandledRankReset = uiState.rankScrollResetVersion
+            rankListState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(scrollToTopSignal) {
+        if (scrollToTopSignal != lastHandledScrollTopSignal) {
+            lastHandledScrollTopSignal = scrollToTopSignal
+            if (uiState.selectedSegment == 0) {
+                libraryListState.animateScrollToItem(0)
             } else {
-                loadRanks(isPullRefresh = true)
+                rankListState.animateScrollToItem(0)
             }
-        },
+        }
+    }
+
+    val activeListState = if (uiState.selectedSegment == 0) libraryListState else rankListState
+
+    PullToRefreshBox(
+        isRefreshing = if (uiState.selectedSegment == 0) uiState.isRefreshingLibrary else uiState.isRefreshingRanks,
+        onRefresh = { browseViewModel.refreshCurrent() },
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
     ) {
         LazyColumn(
-            state = listState,
+            state = activeListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = bottomInsetPadding + 16.dp)
         ) {
-            // Top bar inside scrollable list: visible at top, scrolls away cleanly as user reads down
             item(key = "browse_header") {
                 Column(
                     modifier = Modifier
@@ -215,14 +616,14 @@ fun BrowseScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                     AppleSegmentedControl(
                         options = listOf("分类书库", "排行榜"),
-                        selectedIndex = selectedSegment,
-                        onSelected = { selectedSegment = it },
+                        selectedIndex = uiState.selectedSegment,
+                        onSelected = { browseViewModel.selectSegment(it) },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
 
-            if (selectedSegment == 0) {
+            if (uiState.selectedSegment == 0) {
                 item(key = "library_filters") {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         LazyRow(
@@ -230,11 +631,11 @@ fun BrowseScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 3.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(SiteCatalog.categories) { cat ->
+                            items(categoriesForActive) { cat ->
                                 FilterChipPill(
                                     label = cat.label,
-                                    selected = selectedCategoryId == cat.id,
-                                    onClick = { selectedCategoryId = cat.id }
+                                    selected = uiState.selectedCategoryId == cat.id,
+                                    onClick = { browseViewModel.selectCategory(cat.id) }
                                 )
                             }
                         }
@@ -242,22 +643,22 @@ fun BrowseScreen(
                             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(SiteCatalog.sortOptions) { sort ->
+                            items(sortOptionsForActive) { sort ->
                                 FilterChipPill(
                                     label = sort.label,
-                                    selected = selectedOrder == sort.order,
-                                    onClick = { selectedOrder = sort.order }
+                                    selected = uiState.selectedOrder == sort.order,
+                                    onClick = { browseViewModel.selectOrder(sort.order) }
                                 )
                             }
                             item {
                                 FilterChipPill(
                                     label = "仅看完结",
-                                    selected = finishedOnly,
-                                    onClick = { finishedOnly = !finishedOnly }
+                                    selected = uiState.finishedOnly,
+                                    onClick = { browseViewModel.toggleFinishedOnly() }
                                 )
                             }
                         }
-                        if (isLoadingLibrary && books.isNotEmpty()) {
+                        if (uiState.isLoadingLibrary && uiState.books.isNotEmpty()) {
                             LinearProgressIndicator(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -272,7 +673,7 @@ fun BrowseScreen(
                 }
 
                 when {
-                    isLoadingLibrary && books.isEmpty() -> {
+                    uiState.isLoadingLibrary && uiState.books.isEmpty() -> {
                         item(key = "library_loading") {
                             Box(
                                 modifier = Modifier
@@ -283,7 +684,7 @@ fun BrowseScreen(
                             }
                         }
                     }
-                    libraryError != null && books.isEmpty() -> {
+                    uiState.libraryError != null && uiState.books.isEmpty() -> {
                         item(key = "library_error") {
                             Box(
                                 modifier = Modifier
@@ -291,14 +692,22 @@ fun BrowseScreen(
                                     .fillMaxWidth()
                             ) {
                                 AppleErrorView(
-                                    errorMessage = libraryError!!,
-                                    onRetry = { loadLibrary(currentPage, null) },
-                                    onOpenSettings = onOpenSettings
+                                    errorMessage = uiState.libraryError!!,
+                                    onRetry = { browseViewModel.loadLibraryPage(uiState.currentPage) },
+                                    onOpenSettings = onOpenSettings,
+                                    verifyActionLabel = if (uiState.libraryIsChallengeError || uiState.libraryError?.contains("人机验证") == true) {
+                                        "打开网页验证"
+                                    } else {
+                                        null
+                                    },
+                                    onVerifyAction = {
+                                        repository.requestManualVerification(activeBaseUrl.orEmpty())
+                                    }
                                 )
                             }
                         }
                     }
-                    books.isEmpty() -> {
+                    uiState.books.isEmpty() -> {
                         item(key = "library_empty") {
                             Box(
                                 modifier = Modifier
@@ -316,11 +725,14 @@ fun BrowseScreen(
                         }
                     }
                     else -> {
-                        itemsIndexed(books, key = { idx, b -> "${currentPage}_${b.bookId}_$idx" }) { idx, book ->
+                        itemsIndexed(
+                            uiState.books,
+                            key = { idx, b -> "${uiState.currentPage}_${b.bookId}_$idx" }
+                        ) { idx, book ->
                             val shape = when {
-                                books.size == 1 -> RoundedCornerShape(14.dp)
+                                uiState.books.size == 1 -> RoundedCornerShape(14.dp)
                                 idx == 0 -> RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
-                                idx == books.lastIndex -> RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
+                                idx == uiState.books.lastIndex -> RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
                                 else -> RoundedCornerShape(0.dp)
                             }
                             Surface(
@@ -336,32 +748,31 @@ fun BrowseScreen(
                                         onClick = { onOpenBook(book.bookId) },
                                         onAuthorClick = { aId, aName -> onOpenAuthor(aId, aName) }
                                     )
-                                    if (idx < books.lastIndex) {
+                                    if (idx < uiState.books.lastIndex) {
                                         AppleDivider(indent = 16.dp)
                                     }
                                 }
                             }
                         }
 
-                        if (totalPages > 1 || nextPageUrl != null || prevPageUrl != null) {
+                        if (uiState.totalPages > 1 || uiState.nextPageUrl != null || uiState.prevPageUrl != null) {
                             item(key = "library_pagination") {
                                 Box(modifier = Modifier.padding(horizontal = 20.dp)) {
                                     ApplePaginationBar(
-                                        currentPage = currentPage,
-                                        totalPages = totalPages,
-                                        hasPrev = currentPage > 1 || prevPageUrl != null,
-                                        hasNext = currentPage < totalPages || nextPageUrl != null,
-                                        isLoading = isLoadingLibrary,
+                                        currentPage = uiState.currentPage,
+                                        totalPages = uiState.totalPages,
+                                        hasPrev = uiState.currentPage > 1 || uiState.prevPageUrl != null,
+                                        hasNext = uiState.currentPage < uiState.totalPages || uiState.nextPageUrl != null,
+                                        isLoading = uiState.isLoadingLibrary,
                                         onPrev = {
-                                            val target = (currentPage - 1).coerceAtLeast(1)
-                                            loadLibrary(target, resolveTargetPageUrl(target))
+                                            val target = (uiState.currentPage - 1).coerceAtLeast(1)
+                                            browseViewModel.loadLibraryPage(target)
                                         },
                                         onNext = {
-                                            val target = currentPage + 1
-                                            loadLibrary(target, resolveTargetPageUrl(target))
+                                            browseViewModel.loadLibraryPage(uiState.currentPage + 1)
                                         },
                                         onJumpToPage = { target ->
-                                            loadLibrary(target, resolveTargetPageUrl(target))
+                                            browseViewModel.loadLibraryPage(target)
                                         }
                                     )
                                 }
@@ -370,19 +781,53 @@ fun BrowseScreen(
                     }
                 }
             } else {
+                item(key = "rank_filters") {
+                    val isPagedKind = rankOptionsForActive.getOrNull(uiState.selectedRankKindIndex)?.order != null
+                    val hasExistingData = if (isPagedKind) uiState.rankBooks.isNotEmpty() else uiState.recommendItems.isNotEmpty()
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(rankOptionsForActive.size) { idx ->
+                                FilterChipPill(
+                                    label = rankOptionsForActive[idx].label,
+                                    selected = idx == uiState.selectedRankKindIndex,
+                                    onClick = { browseViewModel.selectRankKind(idx) }
+                                )
+                            }
+                        }
+                        if (uiState.isLoadingRanks && hasExistingData) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp),
+                                color = colors.accent,
+                                trackColor = colors.separator.copy(alpha = 0.4f)
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                }
+
+                val activeOption = rankOptionsForActive.getOrElse(uiState.selectedRankKindIndex) { rankOptionsForActive.first() }
+                val isPagedRank = activeOption.order != null
+                val isRankEmpty = if (isPagedRank) uiState.rankBooks.isEmpty() else uiState.recommendItems.isEmpty()
+
                 when {
-                    isLoadingRanks && rankBoards.isEmpty() -> {
+                    uiState.isLoadingRanks && isRankEmpty -> {
                         item(key = "rank_loading") {
                             Box(
                                 modifier = Modifier
                                     .fillParentMaxHeight(0.62f)
                                     .fillMaxWidth()
                             ) {
-                                AppleLoadingView("正在获取排行榜...")
+                                AppleLoadingView("正在获取${activeOption.label}...")
                             }
                         }
                     }
-                    rankError != null && rankBoards.isEmpty() -> {
+                    uiState.rankError != null && isRankEmpty -> {
                         item(key = "rank_error") {
                             Box(
                                 modifier = Modifier
@@ -390,14 +835,22 @@ fun BrowseScreen(
                                     .fillMaxWidth()
                             ) {
                                 AppleErrorView(
-                                    errorMessage = rankError!!,
-                                    onRetry = { loadRanks() },
-                                    onOpenSettings = onOpenSettings
+                                    errorMessage = uiState.rankError!!,
+                                    onRetry = { browseViewModel.retryRanks() },
+                                    onOpenSettings = onOpenSettings,
+                                    verifyActionLabel = if (uiState.rankIsChallengeError || uiState.rankError?.contains("人机验证") == true) {
+                                        "打开网页验证"
+                                    } else {
+                                        null
+                                    },
+                                    onVerifyAction = {
+                                        repository.requestManualVerification(activeBaseUrl.orEmpty())
+                                    }
                                 )
                             }
                         }
                     }
-                    rankBoards.isEmpty() -> {
+                    isRankEmpty -> {
                         item(key = "rank_empty") {
                             Box(
                                 modifier = Modifier
@@ -409,139 +862,87 @@ fun BrowseScreen(
                             }
                         }
                     }
-                    else -> {
-                        val activeBoard = rankBoards.getOrElse(selectedBoardIndex) { rankBoards.first() }
-                        val activeTab = activeBoard.tabs.getOrElse(selectedTabIndex) { activeBoard.tabs.first() }
-
-                        item(key = "rank_filters") {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                if (rankBoards.size > 1) {
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 3.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        items(rankBoards.size) { idx ->
-                                            FilterChipPill(
-                                                label = rankBoards[idx].boardTitle,
-                                                selected = idx == selectedBoardIndex,
-                                                onClick = {
-                                                    selectedBoardIndex = idx
-                                                    selectedTabIndex = 0
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                                if (activeBoard.tabs.size > 1) {
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        items(activeBoard.tabs.size) { idx ->
-                                            FilterChipPill(
-                                                label = activeBoard.tabs[idx].title,
-                                                selected = idx == selectedTabIndex,
-                                                onClick = { selectedTabIndex = idx }
-                                            )
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(6.dp))
+                    isPagedRank -> {
+                        val rankOffset = (uiState.rankCurrentPage - 1) * uiState.rankPageSize.coerceAtLeast(1)
+                        itemsIndexed(
+                            uiState.rankBooks,
+                            key = { idx, b -> "rank_${activeOption.id}_${uiState.rankCurrentPage}_${b.bookId}_$idx" }
+                        ) { idx, book ->
+                            val rankNum = rankOffset + idx + 1
+                            val shape = when {
+                                uiState.rankBooks.size == 1 -> RoundedCornerShape(14.dp)
+                                idx == 0 -> RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+                                idx == uiState.rankBooks.lastIndex -> RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
+                                else -> RoundedCornerShape(0.dp)
                             }
-                        }
-
-                        item(key = "rank_list_${selectedBoardIndex}_${selectedTabIndex}") {
-                            Box(modifier = Modifier.padding(horizontal = 20.dp)) {
-                                AppleInsetGroupedCard {
-                                    activeTab.items.forEachIndexed { idx, item ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { onOpenBook(item.bookId) }
-                                                .padding(horizontal = 16.dp, vertical = 13.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            val badgeBg = when (item.rank) {
-                                                1 -> Color(0xFFD94F45)
-                                                2 -> Color(0xFFE07A38)
-                                                3 -> Color(0xFFD4A037)
-                                                else -> colors.pillFill
-                                            }
-                                            val badgeFg = if (item.rank <= 3) Color.White else colors.secondaryText
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(24.dp)
-                                                    .clip(RoundedCornerShape(7.dp))
-                                                    .background(badgeBg),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = item.rank.toString(),
-                                                    color = badgeFg,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.width(12.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = item.title,
-                                                    color = colors.primaryText,
-                                                    fontSize = 15.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                if (item.author.isNotBlank()) {
-                                                    Text(
-                                                        text = item.author,
-                                                        color = colors.accentBlue,
-                                                        fontSize = 12.sp,
-                                                        maxLines = 1,
-                                                        modifier = Modifier
-                                                            .clickable { onOpenAuthor(null, item.author) }
-                                                            .padding(vertical = 1.dp)
-                                                    )
-                                                }
-                                            }
-                                            Icon(
-                                                imageVector = Icons.Rounded.ChevronRight,
-                                                contentDescription = null,
-                                                tint = colors.tertiaryText,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        if (idx < activeTab.items.lastIndex) {
-                                            AppleDivider(indent = 44.dp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        item(key = "rank_footer") {
-                            Box(
+                            Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 12.dp),
-                                contentAlignment = Alignment.Center
+                                    .padding(horizontal = 20.dp),
+                                color = colors.card,
+                                shape = shape
                             ) {
-                                TextButton(
-                                    onClick = {
-                                        selectedCategoryId = ""
-                                        selectedOrder = when {
-                                            activeTab.title.contains("字数") -> "4"
-                                            activeTab.title.contains("推荐") || activeTab.title.contains("点击") -> "2"
-                                            else -> "0"
-                                        }
-                                        selectedSegment = 0
-                                    }
-                                ) {
-                                    Text(
-                                        text = "榜单展示前 ${activeTab.items.size} 名 · 去分类书库翻页浏览完整榜单 ›",
-                                        color = colors.accentBlue,
-                                        fontSize = 13.sp
+                                Column {
+                                    RankBookRow(
+                                        rank = rankNum,
+                                        title = book.title,
+                                        author = book.author,
+                                        authorId = book.authorId,
+                                        wordCount = book.wordCount,
+                                        updatedAt = book.updatedAt,
+                                        onClick = { onOpenBook(book.bookId) },
+                                        onAuthorClick = { aId, aName -> onOpenAuthor(aId, aName) }
                                     )
+                                    if (idx < uiState.rankBooks.lastIndex) {
+                                        AppleDivider(indent = 52.dp)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (uiState.rankTotalPages > 1 || uiState.rankNextPageUrl != null || uiState.rankPrevPageUrl != null) {
+                            item(key = "rank_pagination") {
+                                Box(modifier = Modifier.padding(horizontal = 20.dp)) {
+                                    ApplePaginationBar(
+                                        currentPage = uiState.rankCurrentPage,
+                                        totalPages = uiState.rankTotalPages,
+                                        hasPrev = uiState.rankCurrentPage > 1 || uiState.rankPrevPageUrl != null,
+                                        hasNext = uiState.rankCurrentPage < uiState.rankTotalPages || uiState.rankNextPageUrl != null,
+                                        isLoading = uiState.isLoadingRanks,
+                                        onPrev = {
+                                            val target = (uiState.rankCurrentPage - 1).coerceAtLeast(1)
+                                            browseViewModel.loadRankTargetPage(target)
+                                        },
+                                        onNext = {
+                                            browseViewModel.loadRankTargetPage(uiState.rankCurrentPage + 1)
+                                        },
+                                        onJumpToPage = { target ->
+                                            browseViewModel.loadRankTargetPage(target)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    else -> {
+                        item(key = "rank_recommend_list") {
+                            Box(modifier = Modifier.padding(horizontal = 20.dp)) {
+                                AppleInsetGroupedCard {
+                                    uiState.recommendItems.forEachIndexed { idx, item ->
+                                        RankBookRow(
+                                            rank = item.rank,
+                                            title = item.title,
+                                            author = item.author,
+                                            authorId = null,
+                                            wordCount = "",
+                                            updatedAt = "",
+                                            onClick = { onOpenBook(item.bookId) },
+                                            onAuthorClick = { _, aName -> onOpenAuthor(null, aName) }
+                                        )
+                                        if (idx < uiState.recommendItems.lastIndex) {
+                                            AppleDivider(indent = 52.dp)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -549,5 +950,112 @@ fun BrowseScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RankBookRow(
+    rank: Int,
+    title: String,
+    author: String,
+    authorId: String?,
+    wordCount: String,
+    updatedAt: String,
+    onClick: () -> Unit,
+    onAuthorClick: (authorId: String?, authorName: String) -> Unit
+) {
+    val colors = LocalAppleColors.current
+    val badgeBg = when (rank) {
+        1 -> Color(0xFFD94F45)
+        2 -> Color(0xFFE07A38)
+        3 -> Color(0xFFD4A037)
+        else -> colors.pillFill
+    }
+    val badgeFg = if (rank <= 3) Color.White else colors.secondaryText
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .widthIn(min = 26.dp)
+                .height(24.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(badgeBg)
+                .padding(horizontal = 5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = rank.toString(),
+                color = badgeFg,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = colors.primaryText,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (author.isNotBlank() || wordCount.isNotBlank() || updatedAt.isNotBlank()) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (author.isNotBlank()) {
+                        Text(
+                            text = author,
+                            color = colors.accentBlue,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { onAuthorClick(authorId, author) }
+                                .padding(vertical = 1.dp)
+                        )
+                    }
+                    if (wordCount.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = colors.pillFill
+                        ) {
+                            Text(
+                                text = SiteParser.formatWordCount(wordCount),
+                                color = colors.secondaryText,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    if (updatedAt.isNotBlank()) {
+                        Text(
+                            text = updatedAt,
+                            color = colors.tertiaryText,
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = colors.tertiaryText,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }

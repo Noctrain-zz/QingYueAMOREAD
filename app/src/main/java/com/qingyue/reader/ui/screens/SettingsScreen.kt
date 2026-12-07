@@ -25,8 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,9 +57,11 @@ import androidx.compose.ui.unit.sp
 import com.qingyue.reader.data.local.UserPreferences
 import com.qingyue.reader.data.model.AppThemeMode
 import com.qingyue.reader.data.model.SiteCatalog
+import com.qingyue.reader.data.model.SiteSourceKind
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleInsetGroupedCard
+import com.qingyue.reader.ui.components.AppleSegmentedControl
 import com.qingyue.reader.ui.theme.LocalAppleColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,13 +83,24 @@ fun SettingsScreen(
 
     val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
     val cacheCount by repository.observeCacheCount().collectAsState(initial = 0)
+    val verificationVersion by repository.verificationVersion.collectAsState()
 
     var showDomainDialog by remember { mutableStateOf(false) }
-    var domainInput by remember(prefs.baseUrl) { mutableStateOf(prefs.baseUrl) }
-    var connectionStatus by remember { mutableStateOf<String?>(null) }
+    var domainInput by remember(prefs.activeSourceKind, prefs.baseUrl) { mutableStateOf(prefs.baseUrl) }
+    var connectionStatus by remember(prefs.activeSourceKind, prefs.baseUrl) { mutableStateOf<String?>(null) }
     var mirrorList by remember { mutableStateOf(repository.getKnownMirrors()) }
     var isSyncingMirrors by remember { mutableStateOf(false) }
     var statusTip by remember { mutableStateOf<String?>(null) }
+    var cookieRefreshTick by remember { mutableIntStateOf(0) }
+
+    val defaultForActive = if (prefs.activeSourceKind == SiteSourceKind.PRIMARY_BRANCH) {
+        SiteCatalog.PRIMARY_BASE_URL
+    } else {
+        SiteCatalog.DEFAULT_BASE_URL
+    }
+    val hasClearanceCookie = remember(prefs.baseUrl, verificationVersion, cookieRefreshTick) {
+        prefs.baseUrl.isNotBlank() && repository.hasClearanceCookie(prefs.baseUrl)
+    }
 
     LaunchedEffect(statusTip) {
         if (statusTip != null) {
@@ -96,12 +112,12 @@ fun SettingsScreen(
     if (showDomainDialog) {
         AlertDialog(
             onDismissRequest = { showDomainDialog = false },
-            title = { Text("自定义书源域名") },
+            title = { Text("配置${prefs.activeSourceKind.label}域名") },
             text = {
                 Column {
                     Text(
-                        text = if (SiteCatalog.DEFAULT_BASE_URL.isNotBlank()) {
-                            "默认地址：${SiteCatalog.DEFAULT_BASE_URL}"
+                        text = if (defaultForActive.isNotBlank()) {
+                            "默认地址：$defaultForActive"
                         } else {
                             "请输入兼容书源的完整域名（例如 https://your-source.example.com）"
                         },
@@ -124,16 +140,16 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         scope.launch {
-                            if (domainInput.isBlank() && SiteCatalog.DEFAULT_BASE_URL.isBlank()) {
-                                repository.preferences.setBaseUrl("")
+                            if (domainInput.isBlank()) {
+                                repository.preferences.setBaseUrlFor(prefs.activeSourceKind, "")
                                 connectionStatus = null
                                 showDomainDialog = false
-                                statusTip = "已清空域名，请填写有效书源地址"
+                                statusTip = "已清空${prefs.activeSourceKind.label}域名"
                             } else {
-                                repository.preferences.setBaseUrl(domainInput)
+                                repository.preferences.setBaseUrlFor(prefs.activeSourceKind, domainInput)
                                 connectionStatus = null
                                 showDomainDialog = false
-                                statusTip = "已更新域名"
+                                statusTip = "已更新${prefs.activeSourceKind.label}域名"
                             }
                         }
                     }
@@ -143,10 +159,10 @@ fun SettingsScreen(
             },
             dismissButton = {
                 Row {
-                    if (SiteCatalog.DEFAULT_BASE_URL.isNotBlank()) {
+                    if (defaultForActive.isNotBlank()) {
                         TextButton(
                             onClick = {
-                                domainInput = SiteCatalog.DEFAULT_BASE_URL
+                                domainInput = defaultForActive
                             }
                         ) {
                             Text("填入默认")
@@ -187,6 +203,45 @@ fun SettingsScreen(
         item {
             SettingsSectionLabel("书源与网络")
             AppleInsetGroupedCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Text("当前使用书源", color = colors.primaryText, fontSize = 15.sp)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (prefs.activeSourceKind == SiteSourceKind.PRIMARY_BRANCH) {
+                            "主书源支持全量书库（首次需网页勾选人机验证）"
+                        } else {
+                            "备用书源支持多镜像自动切换，免网页验证"
+                        },
+                        color = colors.secondaryText,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    AppleSegmentedControl(
+                        options = listOf(SiteSourceKind.PRIMARY_BRANCH.label, SiteSourceKind.BACKUP_LEGACY.label),
+                        selectedIndex = if (prefs.activeSourceKind == SiteSourceKind.PRIMARY_BRANCH) 0 else 1,
+                        onSelected = { idx ->
+                            val targetKind = if (idx == 0) {
+                                SiteSourceKind.PRIMARY_BRANCH
+                            } else {
+                                SiteSourceKind.BACKUP_LEGACY
+                            }
+                            if (targetKind != prefs.activeSourceKind) {
+                                scope.launch {
+                                    repository.preferences.setActiveSourceKind(targetKind)
+                                    connectionStatus = null
+                                    statusTip = "已切换至${targetKind.label}"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                AppleDivider(indent = 16.dp)
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -205,7 +260,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("当前站点域名", color = colors.primaryText, fontSize = 15.sp)
+                        Text("${prefs.activeSourceKind.label}域名", color = colors.primaryText, fontSize = 15.sp)
                         Text(
                             text = prefs.baseUrl.ifBlank { "未配置（点击填写书源域名）" },
                             color = colors.secondaryText,
@@ -247,7 +302,63 @@ fun SettingsScreen(
                     )
                 }
 
-                if (SiteCatalog.RELEASE_PAGE_URL.isNotBlank()) {
+                if (prefs.activeSourceKind == SiteSourceKind.PRIMARY_BRANCH) {
+                    AppleDivider(indent = 16.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (prefs.primaryBaseUrl.isBlank()) {
+                                    statusTip = "请先配置主书源域名"
+                                } else {
+                                    repository.requestManualVerification(prefs.primaryBaseUrl)
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            tint = colors.accentBlue,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("网页人机验证", color = colors.primaryText, fontSize = 15.sp)
+                            Text(
+                                text = if (hasClearanceCookie) "已获取验证 Cookie · 点击可重新验证" else "未验证 · 点击打开内置网页勾选",
+                                color = if (hasClearanceCookie) colors.accentBlue else colors.secondaryText,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Text("打开", color = colors.accentBlue, fontSize = 14.sp)
+                    }
+                    AppleDivider(indent = 48.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (prefs.primaryBaseUrl.isNotBlank()) {
+                                    repository.clearSiteCookies(prefs.primaryBaseUrl)
+                                    cookieRefreshTick++
+                                    connectionStatus = null
+                                    statusTip = "已清除主书源验证 Cookie"
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = null,
+                            tint = colors.secondaryText,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text("清除验证 Cookie", color = colors.primaryText, fontSize = 15.sp)
+                    }
+                } else if (SiteCatalog.RELEASE_PAGE_URL.isNotBlank()) {
                     AppleDivider(indent = 16.dp)
 
                     Row(
@@ -261,7 +372,7 @@ fun SettingsScreen(
                                             mirrorList = list
                                             val firstAvailable = list.firstOrNull { it.isAvailable }
                                             if (firstAvailable != null) {
-                                                repository.preferences.setBaseUrl(firstAvailable.url)
+                                                repository.preferences.setBackupBaseUrl(firstAvailable.url)
                                                 statusTip = "已同步发布页 ${list.size} 条线路，已切换至 ${firstAvailable.label}"
                                             } else {
                                                 statusTip = "已同步 ${list.size} 条线路"
@@ -317,19 +428,19 @@ fun SettingsScreen(
             }
         }
 
-        // Available mirror list quick-switch
-        if (mirrorList.isNotEmpty()) {
+        // Available mirror list quick-switch (backup source only)
+        if (prefs.activeSourceKind == SiteSourceKind.BACKUP_LEGACY && mirrorList.isNotEmpty()) {
             item {
                 SettingsSectionLabel("可用线路快速切换（点击切换）")
                 AppleInsetGroupedCard {
                     mirrorList.forEachIndexed { idx, mirror ->
-                        val isSelected = prefs.baseUrl.equals(mirror.url, ignoreCase = true)
+                        val isSelected = prefs.backupBaseUrl.equals(mirror.url, ignoreCase = true)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
                                     scope.launch {
-                                        repository.preferences.setBaseUrl(mirror.url)
+                                        repository.preferences.setBackupBaseUrl(mirror.url)
                                         connectionStatus = null
                                         statusTip = "已切换至 ${mirror.label}"
                                     }

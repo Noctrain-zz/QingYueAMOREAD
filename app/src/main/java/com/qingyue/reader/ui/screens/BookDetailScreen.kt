@@ -56,8 +56,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingyue.reader.data.local.ReadingHistoryEntity
+import com.qingyue.reader.data.local.UserPreferences
 import com.qingyue.reader.data.model.BookDetail
 import com.qingyue.reader.data.model.ChapterItem
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.model.SourceIds
+import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.remote.SiteParser
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleBookCover
@@ -84,6 +88,8 @@ fun BookDetailScreen(
 
     val isBookmarked by repository.observeIsBookmarked(bookId).collectAsState(initial = false)
     val history by repository.observeHistoryForBook(bookId).collectAsState(initial = null)
+    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
+    val verificationVersion by repository.verificationVersion.collectAsState()
     var detail by remember { mutableStateOf<BookDetail?>(null) }
     var allChapters by remember { mutableStateOf<List<ChapterItem>>(emptyList()) }
     var currentPage by remember { mutableIntStateOf(1) }
@@ -92,13 +98,21 @@ fun BookDetailScreen(
     var isLoading by remember { mutableStateOf(true) }
     var isLoadingMoreChapters by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isChallengeError by remember { mutableStateOf(false) }
     var reverseOrder by remember { mutableStateOf(false) }
     var introExpanded by remember { mutableStateOf(false) }
+
+    val targetBaseUrl = if (SourceIds.kindOf(bookId) == SiteSourceKind.PRIMARY_BRANCH) {
+        prefs.primaryBaseUrl
+    } else {
+        prefs.backupBaseUrl
+    }
 
     fun loadInitial() {
         scope.launch {
             isLoading = true
             errorMessage = null
+            isChallengeError = false
             runCatching { repository.getBookDetail(bookId, 1) }
                 .onSuccess { d ->
                     detail = d
@@ -107,8 +121,10 @@ fun BookDetailScreen(
                     totalPages = d.totalPages
                     nextPageUrl = d.nextPageUrl
                 }
-                .onFailure {
-                    errorMessage = it.message ?: "加载书籍详情失败"
+                .onFailure { err ->
+                    isChallengeError = err is SiteClient.ChallengeRequiredException ||
+                        err.message?.contains("人机验证") == true
+                    errorMessage = err.message ?: "加载书籍详情失败"
                 }
             isLoading = false
         }
@@ -133,6 +149,16 @@ fun BookDetailScreen(
 
     LaunchedEffect(bookId) {
         loadInitial()
+    }
+
+    var lastVerifyVersion by remember { mutableIntStateOf(verificationVersion) }
+    LaunchedEffect(verificationVersion) {
+        if (verificationVersion != lastVerifyVersion) {
+            lastVerifyVersion = verificationVersion
+            if (detail == null && errorMessage != null) {
+                loadInitial()
+            }
+        }
     }
 
     Column(
@@ -196,7 +222,15 @@ fun BookDetailScreen(
             errorMessage != null && detail == null -> AppleErrorView(
                 errorMessage = errorMessage!!,
                 onRetry = { loadInitial() },
-                onOpenSettings = onOpenSettings
+                onOpenSettings = onOpenSettings,
+                verifyActionLabel = if (isChallengeError || errorMessage?.contains("人机验证") == true) {
+                    "打开网页验证"
+                } else {
+                    null
+                },
+                onVerifyAction = {
+                    repository.requestManualVerification(targetBaseUrl)
+                }
             )
             else -> {
                 val book = detail ?: return@Column

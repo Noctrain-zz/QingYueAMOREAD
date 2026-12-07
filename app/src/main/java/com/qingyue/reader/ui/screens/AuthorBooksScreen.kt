@@ -23,7 +23,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,7 +36,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.qingyue.reader.data.local.UserPreferences
 import com.qingyue.reader.data.model.PagedBooks
+import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleErrorView
@@ -52,24 +56,42 @@ fun AuthorBooksScreen(
 ) {
     val colors = LocalAppleColors.current
     val scope = rememberCoroutineScope()
+    val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
+    val verificationVersion by repository.verificationVersion.collectAsState()
 
     var pagedBooks by remember { mutableStateOf<PagedBooks?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isChallengeError by remember { mutableStateOf(false) }
 
     fun loadAuthor() {
         scope.launch {
             isLoading = true
             errorMessage = null
+            isChallengeError = false
             runCatching { repository.getAuthorBooks(authorId, authorName) }
                 .onSuccess { pagedBooks = it }
-                .onFailure { errorMessage = it.message ?: "加载作者作品失败" }
+                .onFailure { err ->
+                    isChallengeError = err is SiteClient.ChallengeRequiredException ||
+                        err.message?.contains("人机验证") == true
+                    errorMessage = err.message ?: "加载作者作品失败"
+                }
             isLoading = false
         }
     }
 
     LaunchedEffect(authorId, authorName) {
         loadAuthor()
+    }
+
+    var lastVerifyVersion by remember { mutableIntStateOf(verificationVersion) }
+    LaunchedEffect(verificationVersion) {
+        if (verificationVersion != lastVerifyVersion) {
+            lastVerifyVersion = verificationVersion
+            if (pagedBooks == null && errorMessage != null) {
+                loadAuthor()
+            }
+        }
     }
 
     Column(
@@ -109,7 +131,15 @@ fun AuthorBooksScreen(
             isLoading -> AppleLoadingView("正在检索作者全部历史作品...")
             errorMessage != null && pagedBooks == null -> AppleErrorView(
                 errorMessage = errorMessage!!,
-                onRetry = { loadAuthor() }
+                onRetry = { loadAuthor() },
+                verifyActionLabel = if (isChallengeError || errorMessage?.contains("人机验证") == true) {
+                    "打开网页验证"
+                } else {
+                    null
+                },
+                onVerifyAction = {
+                    repository.requestManualVerification(prefs.baseUrl)
+                }
             )
             pagedBooks?.books.isNullOrEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

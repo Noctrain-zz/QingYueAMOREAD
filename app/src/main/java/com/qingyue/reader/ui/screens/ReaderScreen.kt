@@ -113,6 +113,9 @@ import com.qingyue.reader.data.model.ChapterItem
 import com.qingyue.reader.data.model.ChapterParagraph
 import com.qingyue.reader.data.model.ParagraphToken
 import com.qingyue.reader.data.model.ReaderTheme
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.model.SourceIds
+import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.remote.SiteParser
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.ChapterSwipeDirection
@@ -166,6 +169,7 @@ fun ReaderScreen(
     val haptic = LocalHapticFeedback.current
     val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
     val hasSeenSwipeGuide by repository.preferences.hasSeenReaderSwipeGuideFlow.collectAsState(initial = true)
+    val verificationVersion by repository.verificationVersion.collectAsState()
     val palette = readerPaletteFor(prefs.readerTheme)
     val isBookmarked by repository.observeIsBookmarked(bookId).collectAsState(initial = false)
 
@@ -182,6 +186,8 @@ fun ReaderScreen(
     var isAppendingNext by remember { mutableStateOf(false) }
     var appendNextError by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isChallengeError by remember { mutableStateOf(false) }
+    var lastFailedChapterId by remember { mutableStateOf(initialChapterId) }
 
     var showControls by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
@@ -273,6 +279,8 @@ fun ReaderScreen(
         chapterLoadJob?.cancel()
         appendNextError = null
         errorMessage = null
+        isChallengeError = false
+        lastFailedChapterId = targetChapterId
 
         val inMemory = loadedChapters.firstOrNull {
             it.chapterId == targetChapterId && it.paragraphs.isNotEmpty()
@@ -341,8 +349,10 @@ fun ReaderScreen(
                     }
                     isLoadingSubPages = false
                 }
-            }.onFailure {
-                errorMessage = it.message ?: "章节加载失败"
+            }.onFailure { err ->
+                isChallengeError = err is SiteClient.ChallengeRequiredException ||
+                    err.message?.contains("人机验证") == true
+                errorMessage = err.message ?: "章节加载失败"
                 isLoadingInitial = false
                 ensureBookDetailLoadedAsync()
             }
@@ -351,6 +361,16 @@ fun ReaderScreen(
 
     LaunchedEffect(bookId, initialChapterId) {
         openChapterFresh(initialChapterId, restoreSavedOffset)
+    }
+
+    var lastVerifyVersion by remember { mutableIntStateOf(verificationVersion) }
+    LaunchedEffect(verificationVersion) {
+        if (verificationVersion != lastVerifyVersion) {
+            lastVerifyVersion = verificationVersion
+            if (loadedChapters.isEmpty() && errorMessage != null) {
+                openChapterFresh(lastFailedChapterId, restoreSavedOffset)
+            }
+        }
     }
 
     val rows: List<ReaderRow> by remember(loadedChapters, catalogChapters) {
@@ -719,14 +739,33 @@ fun ReaderScreen(
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(
-                                onClick = { openChapterFresh(initialChapterId, false) },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.text)
-                            ) {
-                                Text("重试", color = palette.background)
-                            }
-                            OutlinedButton(onClick = onBack) {
-                                Text("返回", color = palette.text)
+                            if (isChallengeError || errorMessage?.contains("人机验证") == true) {
+                                Button(
+                                    onClick = {
+                                        val targetBase = if (SourceIds.kindOf(lastFailedChapterId) == SiteSourceKind.PRIMARY_BRANCH) {
+                                            prefs.primaryBaseUrl
+                                        } else {
+                                            prefs.backupBaseUrl
+                                        }
+                                        repository.requestManualVerification(targetBase)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.text)
+                                ) {
+                                    Text("打开网页验证", color = palette.background)
+                                }
+                                OutlinedButton(onClick = { openChapterFresh(lastFailedChapterId, restoreSavedOffset) }) {
+                                    Text("重试", color = palette.text)
+                                }
+                            } else {
+                                Button(
+                                    onClick = { openChapterFresh(lastFailedChapterId, restoreSavedOffset) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.text)
+                                ) {
+                                    Text("重试", color = palette.background)
+                                }
+                                OutlinedButton(onClick = onBack) {
+                                    Text("返回", color = palette.text)
+                                }
                             }
                         }
                     }

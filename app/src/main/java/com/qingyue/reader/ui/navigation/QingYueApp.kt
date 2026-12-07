@@ -60,6 +60,7 @@ import com.qingyue.reader.QingYueApplication
 import com.qingyue.reader.data.local.UserPreferences
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.BrandSplashOverlay
+import com.qingyue.reader.ui.components.CloudflareVerifyOverlay
 import com.qingyue.reader.ui.components.ContinueReadingBar
 import com.qingyue.reader.ui.screens.AuthorBooksScreen
 import com.qingyue.reader.ui.screens.BookDetailScreen
@@ -112,6 +113,7 @@ fun QingYueApp(
     showInitialSplash: Boolean = false
 ) {
     val prefs by repository.preferences.preferencesFlow.collectAsState(initial = UserPreferences())
+    val pendingChallenge by repository.pendingChallenge.collectAsState()
     var splashVisible by remember { mutableStateOf(showInitialSplash) }
 
     QingYueTheme(appThemeMode = prefs.appThemeMode) {
@@ -123,6 +125,7 @@ fun QingYueApp(
         var browseInitialCategory by remember { mutableStateOf("") }
         var browseInitialOrder by remember { mutableStateOf("0") }
         var browseNavVersion by remember { mutableIntStateOf(0) }
+        var discoverScrollTopSignal by remember { mutableIntStateOf(0) }
         var browseScrollTopSignal by remember { mutableIntStateOf(0) }
         var continueBarDismissed by remember { mutableStateOf(false) }
 
@@ -173,6 +176,10 @@ fun QingYueApp(
         )
 
         fun switchTab(route: String) {
+            if (route == Routes.DISCOVER && currentRoute == Routes.DISCOVER) {
+                discoverScrollTopSignal++
+                return
+            }
             if (route == Routes.BROWSE && currentRoute == Routes.BROWSE) {
                 browseScrollTopSignal++
                 return
@@ -211,6 +218,7 @@ fun QingYueApp(
                     DiscoverScreen(
                         repository = repository,
                         bottomInsetPadding = bottomInsetPadding,
+                        scrollToTopSignal = discoverScrollTopSignal,
                         onOpenSearch = { navController.navigate(Routes.SEARCH) },
                         onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
                         onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) },
@@ -427,6 +435,17 @@ fun QingYueApp(
                     }
                 }
             }
+            }
+
+            pendingChallenge?.let { challenge ->
+                CloudflareVerifyOverlay(
+                    targetUrl = challenge.url,
+                    effectiveUserAgent = repository.getEffectiveUserAgent(),
+                    onVerified = { verifiedUrl, verifiedHtml ->
+                        repository.onChallengeVerified(verifiedUrl, verifiedHtml)
+                    },
+                    onDismiss = { repository.dismissChallenge() }
+                )
             }
 
             if (splashVisible) {

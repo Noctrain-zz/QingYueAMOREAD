@@ -446,6 +446,8 @@ fun AppleErrorView(
     errorMessage: String,
     onRetry: () -> Unit,
     onOpenSettings: (() -> Unit)? = null,
+    verifyActionLabel: String? = null,
+    onVerifyAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalAppleColors.current
@@ -469,32 +471,60 @@ fun AppleErrorView(
             )
             Spacer(modifier = Modifier.height(20.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    onClick = onRetry,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("重试")
-                }
-                if (onOpenSettings != null) {
+                if (onVerifyAction != null && !verifyActionLabel.isNullOrBlank()) {
+                    Button(
+                        onClick = onVerifyAction,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent)
+                    ) {
+                        Text(verifyActionLabel)
+                    }
                     OutlinedButton(
-                        onClick = onOpenSettings,
+                        onClick = onRetry,
                         shape = CircleShape
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Settings,
+                            imageVector = Icons.Rounded.Refresh,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("更换域名")
+                        Text("重试")
                     }
+                } else {
+                    Button(
+                        onClick = onRetry,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("重试")
+                    }
+                    if (onOpenSettings != null) {
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            shape = CircleShape
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("更换域名")
+                        }
+                    }
+                }
+            }
+            if (onVerifyAction != null && !verifyActionLabel.isNullOrBlank() && onOpenSettings != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(onClick = onOpenSettings) {
+                    Text("前往设置更换域名", color = colors.accentBlue, fontSize = 13.sp)
                 }
             }
         }
