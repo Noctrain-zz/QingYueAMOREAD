@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.10] - 2026-12-07
+
+### English Summary
+
+#### Added
+- **Custom Favorite Folders**: Added custom folders inside History → Favorites to organize both favorite books and favorite authors together, supporting single-item moves, in-folder multi-select batch adding, renaming, and safe folder deletion (deleting a folder returns items to the default favorites list without un-favoriting them), backed by non-destructive Room database migration (`v4 -> v5`).
+- **Collapsible Favorite Sections**: Made the Folders, Favorite Authors, and Favorite Books section headers tappable to smoothly collapse or expand their contents on both the favorites root view and inside individual folders (with system Back navigation from an open folder back to the favorites root).
+- **Favorite Destination Bottom Sheet**: Connected Book Details, Author Portfolio, and the Reader top bar to a unified bottom sheet (`FavoritePickerBottomSheet`) allowing users to choose between Default Favorites and existing folders, create a new folder inline with automatic selection, or manage/remove already-favorited items.
+
+#### Improved
+- **Unified QingYue Visual & Copy Polish**: Aligned all new folder rows, dialogs, selection indicators, and bottom-sheet buttons with QingYue's Apple Books-inspired aesthetic (`colors.accent`, `AppleInsetGroupedCard` containers, `CircleShape` primary buttons, and compact pill actions), and made the picker list adapt flexibly on shorter/landscape screens so action buttons always remain visible.
+
+### 中文更新摘要
+
+#### 新增功能
+- **足迹收藏自定义文件夹**：在「足迹 → 收藏」中支持创建自定义文件夹来统一归类收藏书籍与收藏作者，提供单条移入、文件夹内批量多选添加、重命名及安全删除文件夹（删除文件夹时自动将内部条目退回「默认收藏」，不会取消用户的收藏；支持本地数据库 `v4 -> v5` 无损平滑迁移）。
+- **分组栏折叠与展开**：收藏根目录与文件夹内部视图的「文件夹」「收藏作者」「收藏书籍」栏均支持点击标题栏平滑折叠或展开内容，打开文件夹后支持按系统返回键回到收藏首页。
+- **全入口收藏位置选择弹窗**：书籍详情页、作者作品集页与阅读器顶栏点击收藏时统一弹出底部收藏面板（「加入收藏 / 管理收藏」），支持自由选择加入「默认收藏」或已有文件夹、在弹窗内直接新建文件夹并自动选中，以及对已收藏条目调整所在目录或取消收藏。
+
+#### 体验优化
+- **情阅视觉与文案统一**：将新增文件夹列表、选择弹窗与对话框全面统一为情阅全站酒红主色、`AppleInsetGroupedCard` 细描边分组卡片、`CircleShape` 胶囊主按钮与克制自然的阅读器命名；同步优化小屏及横屏下弹窗列表的自适应高度，确保底部操作按钮始终完整可见。
+
+---
+
 ## [2.0.7] - 2026-12-07
 
 ### English Summary
