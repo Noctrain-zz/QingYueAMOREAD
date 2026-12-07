@@ -124,6 +124,7 @@ fun MoveToFolderDialog(
     itemLabel: String,
     currentFolderId: Long?,
     folders: List<FolderSummary>,
+    showMoveToDefaultOption: Boolean = currentFolderId != null,
     onDismiss: () -> Unit,
     onSelectFolder: (Long?) -> Unit,
     onCreateNewAndMove: () -> Unit
@@ -154,7 +155,7 @@ fun MoveToFolderDialog(
                         .fillMaxWidth()
                         .heightIn(max = 280.dp)
                 ) {
-                    if (currentFolderId != null) {
+                    if (showMoveToDefaultOption) {
                         item(key = "remove_from_folder") {
                             Row(
                                 modifier = Modifier
@@ -505,6 +506,42 @@ fun DeleteFolderConfirmDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("取消", color = colors.secondaryText)
+            }
+        }
+    )
+}
+
+/**
+ * 多选批量取消收藏确认弹窗，明确告知待取消条目总数与构成。
+ */
+@Composable
+fun BatchDeleteFavoritesDialog(
+    summaryText: String,
+    totalCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val colors = LocalAppleColors.current
+    val detail = if (summaryText.isNotBlank()) {
+        "将取消所选 $summaryText 的收藏记录，操作后可在详情页或作者页重新收藏。"
+    } else {
+        "将取消所选 $totalCount 项收藏记录。"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.card,
+        shape = RoundedCornerShape(18.dp),
+        title = { Text("取消所选收藏？", color = colors.primaryText) },
+        text = { Text(detail, color = colors.secondaryText) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("取消收藏", color = colors.accent, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("保留", color = colors.secondaryText)
             }
         }
     )

@@ -6,6 +6,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -68,6 +72,7 @@ import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleInsetGroupedCard
 import com.qingyue.reader.ui.components.AppleSegmentedControl
 import com.qingyue.reader.ui.screens.history.BatchAssignFolderDialog
+import com.qingyue.reader.ui.screens.history.BatchDeleteFavoritesDialog
 import com.qingyue.reader.ui.screens.history.CollapsibleSectionHeader
 import com.qingyue.reader.ui.screens.history.DeleteFolderConfirmDialog
 import com.qingyue.reader.ui.screens.history.FavoriteAuthorRow
@@ -75,6 +80,7 @@ import com.qingyue.reader.ui.screens.history.FavoriteBookRow
 import com.qingyue.reader.ui.screens.history.FavoriteCollectionOrganizer
 import com.qingyue.reader.ui.screens.history.FavoriteCollectionSnapshot
 import com.qingyue.reader.ui.screens.history.FavoriteFolderRow
+import com.qingyue.reader.ui.screens.history.FavoriteSelectionActionBar
 import com.qingyue.reader.ui.screens.history.FolderDetailHeaderBar
 import com.qingyue.reader.ui.screens.history.FolderNameDialog
 import com.qingyue.reader.ui.screens.history.FolderSummary
@@ -110,6 +116,7 @@ fun HistoryScreen(
 ) {
     val colors = LocalAppleColors.current
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     val historyList by repository.observeHistory().collectAsStateWithLifecycle(initialValue = emptyList())
     val bookmarks by repository.observeBookmarks().collectAsStateWithLifecycle(initialValue = emptyList())
     val favoriteAuthors by repository.observeFavoriteAuthors().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -123,6 +130,10 @@ fun HistoryScreen(
     var isFolderAuthorsCollapsed by rememberSaveable { mutableStateOf(false) }
     var isFolderBooksCollapsed by rememberSaveable { mutableStateOf(false) }
 
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedBookIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedAuthorKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+
     var showClearDialog by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var renamingFolder by remember { mutableStateOf<FavoriteFolderEntity?>(null) }
@@ -130,20 +141,50 @@ fun HistoryScreen(
     var batchAssignFolder by remember { mutableStateOf<FavoriteFolderEntity?>(null) }
     var movingTarget by remember { mutableStateOf<MoveTarget?>(null) }
     var pendingMoveTargetAfterCreate by remember { mutableStateOf<MoveTarget?>(null) }
+    var showBatchMoveDialog by remember { mutableStateOf(false) }
+    var showBatchDeleteDialog by remember { mutableStateOf(false) }
+    var pendingBatchMoveAfterCreate by remember { mutableStateOf(false) }
+
+    fun exitSelectionMode() {
+        isSelectionMode = false
+        selectedBookIds = emptySet()
+        selectedAuthorKeys = emptySet()
+        showBatchMoveDialog = false
+        showBatchDeleteDialog = false
+        pendingBatchMoveAfterCreate = false
+    }
 
     LaunchedEffect(selectedTab, favoriteFolders) {
         if (selectedTab != 1) {
             activeFolderId = null
+            exitSelectionMode()
         } else {
             val currentId = activeFolderId
             if (currentId != null && favoriteFolders.none { it.id == currentId }) {
                 activeFolderId = null
+                exitSelectionMode()
             }
+        }
+    }
+
+    LaunchedEffect(activeFolderId) {
+        exitSelectionMode()
+    }
+
+    LaunchedEffect(bookmarks, favoriteAuthors) {
+        if (isSelectionMode) {
+            val validBookIds = bookmarks.mapTo(HashSet()) { it.bookId }
+            val validAuthorKeys = favoriteAuthors.mapTo(HashSet()) { it.authorKey }
+            selectedBookIds = selectedBookIds.filterTo(HashSet()) { it in validBookIds }
+            selectedAuthorKeys = selectedAuthorKeys.filterTo(HashSet()) { it in validAuthorKeys }
         }
     }
 
     BackHandler(enabled = selectedTab == 1 && activeFolderId != null) {
         activeFolderId = null
+    }
+    BackHandler(enabled = selectedTab == 1 && isSelectionMode) {
+        exitSelectionMode()
     }
 
     val snapshot = remember(favoriteFolders, favoriteAuthors, bookmarks) {
@@ -153,7 +194,54 @@ fun HistoryScreen(
             books = bookmarks
         )
     }
+    val openSummary = activeFolderId?.let { id ->
+        snapshot.folderSummaries.firstOrNull { it.folder.id == id }
+    }
+    val openFolderItems = remember(openSummary?.folder?.id, favoriteAuthors, bookmarks) {
+        openSummary?.let { summary ->
+            FavoriteCollectionOrganizer.itemsInFolder(
+                folderId = summary.folder.id,
+                authors = favoriteAuthors,
+                books = bookmarks
+            )
+        }
+    }
+    val visibleAuthors = openFolderItems?.authors ?: snapshot.unfiledAuthors
+    val visibleBooks = openFolderItems?.books ?: snapshot.unfiledBooks
+    val visibleAuthorKeys = remember(visibleAuthors) { visibleAuthors.map { it.authorKey } }
+    val visibleBookIds = remember(visibleBooks) { visibleBooks.map { it.bookId } }
+    val selectedCount = selectedAuthorKeys.size + selectedBookIds.size
+    val allVisibleSelected = FavoriteCollectionOrganizer.isAllSelected(
+        selectedAuthorKeys = selectedAuthorKeys,
+        selectedBookIds = selectedBookIds,
+        visibleAuthorKeys = visibleAuthorKeys,
+        visibleBookIds = visibleBookIds
+    )
     val existingFolderNames = remember(favoriteFolders) { favoriteFolders.map { it.name } }
+
+    fun toggleBookSelection(bookId: String) {
+        selectedBookIds = if (bookId in selectedBookIds) selectedBookIds - bookId else selectedBookIds + bookId
+    }
+
+    fun toggleAuthorSelection(authorKey: String) {
+        selectedAuthorKeys = if (authorKey in selectedAuthorKeys) {
+            selectedAuthorKeys - authorKey
+        } else {
+            selectedAuthorKeys + authorKey
+        }
+    }
+
+    fun startSelectionWithBook(bookId: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        isSelectionMode = true
+        selectedBookIds = selectedBookIds + bookId
+    }
+
+    fun startSelectionWithAuthor(authorKey: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        isSelectionMode = true
+        selectedAuthorKeys = selectedAuthorKeys + authorKey
+    }
 
     if (showClearDialog) {
         AlertDialog(
@@ -179,26 +267,38 @@ fun HistoryScreen(
     }
 
     if (showCreateFolderDialog) {
-        val pendingTarget = pendingMoveTargetAfterCreate
+        val pendingSingleTarget = pendingMoveTargetAfterCreate
+        val pendingBatch = pendingBatchMoveAfterCreate
+        val isMovingAfterCreate = pendingSingleTarget != null || pendingBatch
         FolderNameDialog(
-            title = if (pendingTarget != null) "新建文件夹并移入" else "新建收藏文件夹",
+            title = if (isMovingAfterCreate) "新建文件夹并移入" else "新建收藏文件夹",
             initialName = "",
-            confirmLabel = if (pendingTarget != null) "创建并移入" else "创建",
+            confirmLabel = if (isMovingAfterCreate) "创建并移入" else "创建",
             existingNames = existingFolderNames,
             onDismiss = {
                 showCreateFolderDialog = false
                 pendingMoveTargetAfterCreate = null
+                pendingBatchMoveAfterCreate = false
             },
             onConfirm = { newName ->
                 showCreateFolderDialog = false
                 val targetToMove = pendingMoveTargetAfterCreate
+                val moveBatch = pendingBatchMoveAfterCreate
                 pendingMoveTargetAfterCreate = null
+                pendingBatchMoveAfterCreate = false
+                val booksSnapshot = selectedBookIds.toList()
+                val authorsSnapshot = selectedAuthorKeys.toList()
                 scope.launch {
                     val createdId = repository.createFavoriteFolder(newName).getOrNull()
-                    if (createdId != null && targetToMove != null) {
-                        when (targetToMove) {
-                            is MoveTarget.Book -> repository.moveBookmarkToFolder(targetToMove.bookmark.bookId, createdId)
-                            is MoveTarget.Author -> repository.moveAuthorToFolder(targetToMove.author.authorKey, createdId)
+                    if (createdId != null) {
+                        if (moveBatch) {
+                            repository.assignItemsToFolder(createdId, booksSnapshot, authorsSnapshot)
+                            exitSelectionMode()
+                        } else if (targetToMove != null) {
+                            when (targetToMove) {
+                                is MoveTarget.Book -> repository.moveBookmarkToFolder(targetToMove.bookmark.bookId, createdId)
+                                is MoveTarget.Author -> repository.moveAuthorToFolder(targetToMove.author.authorKey, createdId)
+                            }
                         }
                     }
                 }
@@ -256,6 +356,7 @@ fun HistoryScreen(
             itemLabel = target.label,
             currentFolderId = target.currentFolderId,
             folders = snapshot.folderSummaries,
+            showMoveToDefaultOption = target.currentFolderId != null,
             onDismiss = { movingTarget = null },
             onSelectFolder = { destinationId ->
                 movingTarget = null
@@ -274,162 +375,310 @@ fun HistoryScreen(
         )
     }
 
-    Column(
+    if (showBatchMoveDialog) {
+        val summaryText = FavoriteCollectionOrganizer.buildBatchSelectionSummary(
+            authorCount = selectedAuthorKeys.size,
+            bookCount = selectedBookIds.size
+        )
+        MoveToFolderDialog(
+            itemLabel = "已选 $summaryText",
+            currentFolderId = openSummary?.folder?.id,
+            folders = snapshot.folderSummaries,
+            showMoveToDefaultOption = openSummary != null,
+            onDismiss = { showBatchMoveDialog = false },
+            onSelectFolder = { destinationId ->
+                showBatchMoveDialog = false
+                val booksSnapshot = selectedBookIds.toList()
+                val authorsSnapshot = selectedAuthorKeys.toList()
+                scope.launch {
+                    repository.assignItemsToFolder(destinationId, booksSnapshot, authorsSnapshot)
+                    exitSelectionMode()
+                }
+            },
+            onCreateNewAndMove = {
+                showBatchMoveDialog = false
+                pendingBatchMoveAfterCreate = true
+                showCreateFolderDialog = true
+            }
+        )
+    }
+
+    if (showBatchDeleteDialog) {
+        val summaryText = FavoriteCollectionOrganizer.buildBatchSelectionSummary(
+            authorCount = selectedAuthorKeys.size,
+            bookCount = selectedBookIds.size
+        )
+        BatchDeleteFavoritesDialog(
+            summaryText = summaryText,
+            totalCount = selectedCount,
+            onDismiss = { showBatchDeleteDialog = false },
+            onConfirm = {
+                showBatchDeleteDialog = false
+                val booksSnapshot = selectedBookIds.toList()
+                val authorsSnapshot = selectedAuthorKeys.toList()
+                scope.launch {
+                    repository.removeFavoritesBatch(booksSnapshot, authorsSnapshot)
+                    exitSelectionMode()
+                }
+            }
+        )
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 14.dp, top = 16.dp, bottom = 10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 14.dp, top = 16.dp, bottom = 10.dp)
             ) {
-                Text(
-                    text = "足迹",
-                    style = MaterialTheme.typography.displaySmall,
-                    color = colors.primaryText
-                )
-                if (selectedTab == 0 && historyList.isNotEmpty()) {
-                    IconButton(onClick = { showClearDialog = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "清空历史",
-                            tint = colors.secondaryText
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "足迹",
+                            style = MaterialTheme.typography.displaySmall,
+                            color = colors.primaryText
                         )
-                    }
-                } else if (selectedTab == 1 && activeFolderId == null) {
-                    Surface(
-                        shape = CircleShape,
-                        color = colors.pillFill,
-                        modifier = Modifier
-                            .padding(end = 6.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                pendingMoveTargetAfterCreate = null
-                                showCreateFolderDialog = true
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CreateNewFolder,
-                                contentDescription = null,
-                                tint = colors.primaryText,
-                                modifier = Modifier.size(15.dp)
-                            )
+                        if (selectedTab == 1 && isSelectionMode) {
                             Text(
-                                text = "新建文件夹",
-                                color = colors.primaryText,
+                                text = "已选 $selectedCount 项",
+                                color = colors.accent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium
                             )
                         }
                     }
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            AppleSegmentedControl(
-                options = listOf("最近阅读 (${historyList.size})", "收藏 (${bookmarks.size + favoriteAuthors.size})"),
-                selectedIndex = selectedTab,
-                onSelected = { selectedTab = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(end = 6.dp)
-            )
-        }
 
-        if (selectedTab == 0) {
-            HistoryRecentTabContent(
-                historyList = historyList,
-                bottomInsetPadding = bottomInsetPadding,
-                onContinueReading = onContinueReading,
-                onOpenBook = onOpenBook,
-                onDeleteHistory = { bookId -> scope.launch { repository.deleteHistory(bookId) } }
-            )
-        } else {
-            val openSummary = activeFolderId?.let { id ->
-                snapshot.folderSummaries.firstOrNull { it.folder.id == id }
-            }
-            if (openSummary != null) {
-                val folderItems = remember(openSummary.folder.id, favoriteAuthors, bookmarks) {
-                    FavoriteCollectionOrganizer.itemsInFolder(
-                        folderId = openSummary.folder.id,
-                        authors = favoriteAuthors,
-                        books = bookmarks
-                    )
-                }
-                FolderDetailContent(
-                    summary = openSummary,
-                    authors = folderItems.authors,
-                    books = folderItems.books,
-                    isAuthorsCollapsed = isFolderAuthorsCollapsed,
-                    isBooksCollapsed = isFolderBooksCollapsed,
-                    bottomInsetPadding = bottomInsetPadding,
-                    onToggleAuthors = { isFolderAuthorsCollapsed = !isFolderAuthorsCollapsed },
-                    onToggleBooks = { isFolderBooksCollapsed = !isFolderBooksCollapsed },
-                    onBack = { activeFolderId = null },
-                    onAddItems = { batchAssignFolder = openSummary.folder },
-                    onRenameFolder = { renamingFolder = openSummary.folder },
-                    onDeleteFolder = { deletingFolderSummary = openSummary },
-                    onOpenAuthor = onOpenAuthor,
-                    onMoveAuthor = { movingTarget = MoveTarget.Author(it) },
-                    onRemoveAuthor = { authorKey -> scope.launch { repository.removeFavoriteAuthor(authorKey) } },
-                    onOpenBook = onOpenBook,
-                    onMoveBook = { movingTarget = MoveTarget.Book(it) },
-                    onRemoveBook = { bm ->
-                        scope.launch {
-                            repository.toggleBookmark(
-                                bm.bookId,
-                                bm.title,
-                                bm.author,
-                                bm.category,
-                                bm.coverUrl,
-                                bm.intro
+                    if (selectedTab == 0 && historyList.isNotEmpty()) {
+                        IconButton(onClick = { showClearDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "清空历史",
+                                tint = colors.secondaryText
                             )
                         }
+                    } else if (selectedTab == 1 && isSelectionMode) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = colors.pillFill,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (allVisibleSelected) {
+                                            selectedAuthorKeys = emptySet()
+                                            selectedBookIds = emptySet()
+                                        } else {
+                                            selectedAuthorKeys = visibleAuthorKeys.toSet()
+                                            selectedBookIds = visibleBookIds.toSet()
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    text = if (allVisibleSelected) "取消全选" else "全选",
+                                    color = colors.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = colors.accent,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { exitSelectionMode() }
+                            ) {
+                                Text(
+                                    text = "完成",
+                                    color = androidx.compose.ui.graphics.Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    } else if (selectedTab == 1 && activeFolderId == null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = colors.pillFill,
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    pendingMoveTargetAfterCreate = null
+                                    pendingBatchMoveAfterCreate = false
+                                    showCreateFolderDialog = true
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CreateNewFolder,
+                                    contentDescription = null,
+                                    tint = colors.primaryText,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "新建文件夹",
+                                    color = colors.primaryText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                AppleSegmentedControl(
+                    options = listOf("最近阅读 (${historyList.size})", "收藏 (${bookmarks.size + favoriteAuthors.size})"),
+                    selectedIndex = selectedTab,
+                    onSelected = { selectedTab = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 6.dp)
+                )
+            }
+
+            if (selectedTab == 0) {
+                HistoryRecentTabContent(
+                    historyList = historyList,
+                    bottomInsetPadding = bottomInsetPadding,
+                    onContinueReading = onContinueReading,
+                    onOpenBook = onOpenBook,
+                    onDeleteHistory = { bookId -> scope.launch { repository.deleteHistory(bookId) } }
                 )
             } else {
-                FavoritesRootTabContent(
-                    snapshot = snapshot,
-                    isFoldersCollapsed = isFoldersCollapsed,
-                    isAuthorsCollapsed = isAuthorsCollapsed,
-                    isBooksCollapsed = isBooksCollapsed,
-                    bottomInsetPadding = bottomInsetPadding,
-                    onToggleFolders = { isFoldersCollapsed = !isFoldersCollapsed },
-                    onToggleAuthors = { isAuthorsCollapsed = !isAuthorsCollapsed },
-                    onToggleBooks = { isBooksCollapsed = !isBooksCollapsed },
-                    onOpenFolder = { activeFolderId = it },
-                    onBatchAddFolder = { batchAssignFolder = it },
-                    onRenameFolder = { renamingFolder = it },
-                    onDeleteFolder = { deletingFolderSummary = it },
-                    onOpenAuthor = onOpenAuthor,
-                    onMoveAuthor = { movingTarget = MoveTarget.Author(it) },
-                    onRemoveAuthor = { authorKey -> scope.launch { repository.removeFavoriteAuthor(authorKey) } },
-                    onOpenBook = onOpenBook,
-                    onMoveBook = { movingTarget = MoveTarget.Book(it) },
-                    onRemoveBook = { bm ->
-                        scope.launch {
-                            repository.toggleBookmark(
-                                bm.bookId,
-                                bm.title,
-                                bm.author,
-                                bm.category,
-                                bm.coverUrl,
-                                bm.intro
-                            )
+                val effectiveBottomPadding = if (isSelectionMode) {
+                    bottomInsetPadding + 88.dp
+                } else {
+                    bottomInsetPadding + 20.dp
+                }
+
+                if (openSummary != null && openFolderItems != null) {
+                    FolderDetailContent(
+                        summary = openSummary,
+                        authors = openFolderItems.authors,
+                        books = openFolderItems.books,
+                        selectionMode = isSelectionMode,
+                        selectedAuthorKeys = selectedAuthorKeys,
+                        selectedBookIds = selectedBookIds,
+                        isAuthorsCollapsed = isFolderAuthorsCollapsed,
+                        isBooksCollapsed = isFolderBooksCollapsed,
+                        contentBottomPadding = effectiveBottomPadding,
+                        onToggleAuthors = { isFolderAuthorsCollapsed = !isFolderAuthorsCollapsed },
+                        onToggleBooks = { isFolderBooksCollapsed = !isFolderBooksCollapsed },
+                        onBack = { activeFolderId = null },
+                        onAddItems = { batchAssignFolder = openSummary.folder },
+                        onRenameFolder = { renamingFolder = openSummary.folder },
+                        onDeleteFolder = { deletingFolderSummary = openSummary },
+                        onAuthorClick = { fa ->
+                            if (isSelectionMode) {
+                                toggleAuthorSelection(fa.authorKey)
+                            } else {
+                                onOpenAuthor(fa.authorId, fa.authorName)
+                            }
+                        },
+                        onAuthorLongClick = { fa -> startSelectionWithAuthor(fa.authorKey) },
+                        onMoveAuthor = { movingTarget = MoveTarget.Author(it) },
+                        onRemoveAuthor = { authorKey -> scope.launch { repository.removeFavoriteAuthor(authorKey) } },
+                        onBookClick = { bm ->
+                            if (isSelectionMode) {
+                                toggleBookSelection(bm.bookId)
+                            } else {
+                                onOpenBook(bm.bookId)
+                            }
+                        },
+                        onBookLongClick = { bm -> startSelectionWithBook(bm.bookId) },
+                        onMoveBook = { movingTarget = MoveTarget.Book(it) },
+                        onRemoveBook = { bm ->
+                            scope.launch {
+                                repository.removeBookmark(bm.bookId)
+                            }
                         }
-                    }
-                )
+                    )
+                } else {
+                    FavoritesRootTabContent(
+                        snapshot = snapshot,
+                        selectionMode = isSelectionMode,
+                        selectedAuthorKeys = selectedAuthorKeys,
+                        selectedBookIds = selectedBookIds,
+                        isFoldersCollapsed = isFoldersCollapsed,
+                        isAuthorsCollapsed = isAuthorsCollapsed,
+                        isBooksCollapsed = isBooksCollapsed,
+                        contentBottomPadding = effectiveBottomPadding,
+                        onToggleFolders = { isFoldersCollapsed = !isFoldersCollapsed },
+                        onToggleAuthors = { isAuthorsCollapsed = !isAuthorsCollapsed },
+                        onToggleBooks = { isBooksCollapsed = !isBooksCollapsed },
+                        onOpenFolder = { activeFolderId = it },
+                        onBatchAddFolder = { batchAssignFolder = it },
+                        onRenameFolder = { renamingFolder = it },
+                        onDeleteFolder = { deletingFolderSummary = it },
+                        onAuthorClick = { fa ->
+                            if (isSelectionMode) {
+                                toggleAuthorSelection(fa.authorKey)
+                            } else {
+                                onOpenAuthor(fa.authorId, fa.authorName)
+                            }
+                        },
+                        onAuthorLongClick = { fa -> startSelectionWithAuthor(fa.authorKey) },
+                        onMoveAuthor = { movingTarget = MoveTarget.Author(it) },
+                        onRemoveAuthor = { authorKey -> scope.launch { repository.removeFavoriteAuthor(authorKey) } },
+                        onBookClick = { bm ->
+                            if (isSelectionMode) {
+                                toggleBookSelection(bm.bookId)
+                            } else {
+                                onOpenBook(bm.bookId)
+                            }
+                        },
+                        onBookLongClick = { bm -> startSelectionWithBook(bm.bookId) },
+                        onMoveBook = { movingTarget = MoveTarget.Book(it) },
+                        onRemoveBook = { bm ->
+                            scope.launch {
+                                repository.removeBookmark(bm.bookId)
+                            }
+                        }
+                    )
+                }
             }
+        }
+
+        AnimatedVisibility(
+            visible = selectedTab == 1 && isSelectionMode,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = bottomInsetPadding + 10.dp)
+        ) {
+            FavoriteSelectionActionBar(
+                selectedCount = selectedCount,
+                moveActionLabel = if (openSummary != null) "移动至..." else "移入文件夹",
+                onMoveToFolder = {
+                    if (selectedCount > 0) {
+                        showBatchMoveDialog = true
+                    }
+                },
+                onBatchDelete = {
+                    if (selectedCount > 0) {
+                        showBatchDeleteDialog = true
+                    }
+                }
+            )
         }
     }
 }
@@ -559,10 +808,13 @@ private fun HistoryRecentTabContent(
 @Composable
 private fun FavoritesRootTabContent(
     snapshot: FavoriteCollectionSnapshot,
+    selectionMode: Boolean,
+    selectedAuthorKeys: Set<String>,
+    selectedBookIds: Set<String>,
     isFoldersCollapsed: Boolean,
     isAuthorsCollapsed: Boolean,
     isBooksCollapsed: Boolean,
-    bottomInsetPadding: Dp,
+    contentBottomPadding: Dp,
     onToggleFolders: () -> Unit,
     onToggleAuthors: () -> Unit,
     onToggleBooks: () -> Unit,
@@ -570,10 +822,12 @@ private fun FavoritesRootTabContent(
     onBatchAddFolder: (FavoriteFolderEntity) -> Unit,
     onRenameFolder: (FavoriteFolderEntity) -> Unit,
     onDeleteFolder: (FolderSummary) -> Unit,
-    onOpenAuthor: (authorId: String?, authorName: String) -> Unit,
+    onAuthorClick: (FavoriteAuthorEntity) -> Unit,
+    onAuthorLongClick: (FavoriteAuthorEntity) -> Unit,
     onMoveAuthor: (FavoriteAuthorEntity) -> Unit,
     onRemoveAuthor: (String) -> Unit,
-    onOpenBook: (String) -> Unit,
+    onBookClick: (BookmarkEntity) -> Unit,
+    onBookLongClick: (BookmarkEntity) -> Unit,
     onMoveBook: (BookmarkEntity) -> Unit,
     onRemoveBook: (BookmarkEntity) -> Unit
 ) {
@@ -607,7 +861,7 @@ private fun FavoritesRootTabContent(
             start = 20.dp,
             end = 20.dp,
             top = 4.dp,
-            bottom = bottomInsetPadding + 20.dp
+            bottom = contentBottomPadding
         )
     ) {
         if (snapshot.folderSummaries.isNotEmpty()) {
@@ -628,6 +882,7 @@ private fun FavoritesRootTabContent(
                         snapshot.folderSummaries.forEachIndexed { idx, summary ->
                             FavoriteFolderRow(
                                 summary = summary,
+                                enabled = !selectionMode,
                                 onClick = { onOpenFolder(summary.folder.id) },
                                 onBatchAdd = { onBatchAddFolder(summary.folder) },
                                 onRename = { onRenameFolder(summary.folder) },
@@ -667,12 +922,15 @@ private fun FavoritesRootTabContent(
                         snapshot.unfiledAuthors.forEachIndexed { idx, fa ->
                             FavoriteAuthorRow(
                                 author = fa,
-                                onOpenAuthor = { onOpenAuthor(fa.authorId, fa.authorName) },
+                                selectionMode = selectionMode,
+                                selected = fa.authorKey in selectedAuthorKeys,
+                                onOpenAuthor = { onAuthorClick(fa) },
+                                onLongClick = { onAuthorLongClick(fa) },
                                 onMoveToFolder = { onMoveAuthor(fa) },
                                 onRemove = { onRemoveAuthor(fa.authorKey) }
                             )
                             if (idx < snapshot.unfiledAuthors.lastIndex) {
-                                AppleDivider(indent = 68.dp)
+                                AppleDivider(indent = if (selectionMode) 102.dp else 68.dp)
                             }
                         }
                     }
@@ -705,12 +963,15 @@ private fun FavoritesRootTabContent(
                         snapshot.unfiledBooks.forEachIndexed { idx, bm ->
                             FavoriteBookRow(
                                 bookmark = bm,
-                                onOpenBook = { onOpenBook(bm.bookId) },
+                                selectionMode = selectionMode,
+                                selected = bm.bookId in selectedBookIds,
+                                onOpenBook = { onBookClick(bm) },
+                                onLongClick = { onBookLongClick(bm) },
                                 onMoveToFolder = { onMoveBook(bm) },
                                 onRemove = { onRemoveBook(bm) }
                             )
                             if (idx < snapshot.unfiledBooks.lastIndex) {
-                                AppleDivider(indent = 76.dp)
+                                AppleDivider(indent = if (selectionMode) 110.dp else 76.dp)
                             }
                         }
                     }
@@ -740,19 +1001,24 @@ private fun FolderDetailContent(
     summary: FolderSummary,
     authors: List<FavoriteAuthorEntity>,
     books: List<BookmarkEntity>,
+    selectionMode: Boolean,
+    selectedAuthorKeys: Set<String>,
+    selectedBookIds: Set<String>,
     isAuthorsCollapsed: Boolean,
     isBooksCollapsed: Boolean,
-    bottomInsetPadding: Dp,
+    contentBottomPadding: Dp,
     onToggleAuthors: () -> Unit,
     onToggleBooks: () -> Unit,
     onBack: () -> Unit,
     onAddItems: () -> Unit,
     onRenameFolder: () -> Unit,
     onDeleteFolder: () -> Unit,
-    onOpenAuthor: (authorId: String?, authorName: String) -> Unit,
+    onAuthorClick: (FavoriteAuthorEntity) -> Unit,
+    onAuthorLongClick: (FavoriteAuthorEntity) -> Unit,
     onMoveAuthor: (FavoriteAuthorEntity) -> Unit,
     onRemoveAuthor: (String) -> Unit,
-    onOpenBook: (String) -> Unit,
+    onBookClick: (BookmarkEntity) -> Unit,
+    onBookLongClick: (BookmarkEntity) -> Unit,
     onMoveBook: (BookmarkEntity) -> Unit,
     onRemoveBook: (BookmarkEntity) -> Unit
 ) {
@@ -767,6 +1033,7 @@ private fun FolderDetailContent(
             folderName = summary.folder.name,
             authorCount = summary.authorCount,
             bookCount = summary.bookCount,
+            selectionMode = selectionMode,
             onBack = onBack,
             onAddItems = onAddItems,
             onRename = onRenameFolder,
@@ -799,7 +1066,7 @@ private fun FolderDetailContent(
         }
 
         LazyColumn(
-            contentPadding = PaddingValues(top = 4.dp, bottom = bottomInsetPadding + 20.dp)
+            contentPadding = PaddingValues(top = 4.dp, bottom = contentBottomPadding)
         ) {
             if (authors.isNotEmpty()) {
                 item(key = "folder_authors_header") {
@@ -819,12 +1086,15 @@ private fun FolderDetailContent(
                             authors.forEachIndexed { idx, fa ->
                                 FavoriteAuthorRow(
                                     author = fa,
-                                    onOpenAuthor = { onOpenAuthor(fa.authorId, fa.authorName) },
+                                    selectionMode = selectionMode,
+                                    selected = fa.authorKey in selectedAuthorKeys,
+                                    onOpenAuthor = { onAuthorClick(fa) },
+                                    onLongClick = { onAuthorLongClick(fa) },
                                     onMoveToFolder = { onMoveAuthor(fa) },
                                     onRemove = { onRemoveAuthor(fa.authorKey) }
                                 )
                                 if (idx < authors.lastIndex) {
-                                    AppleDivider(indent = 68.dp)
+                                    AppleDivider(indent = if (selectionMode) 102.dp else 68.dp)
                                 }
                             }
                         }
@@ -855,12 +1125,15 @@ private fun FolderDetailContent(
                             books.forEachIndexed { idx, bm ->
                                 FavoriteBookRow(
                                     bookmark = bm,
-                                    onOpenBook = { onOpenBook(bm.bookId) },
+                                    selectionMode = selectionMode,
+                                    selected = bm.bookId in selectedBookIds,
+                                    onOpenBook = { onBookClick(bm) },
+                                    onLongClick = { onBookLongClick(bm) },
                                     onMoveToFolder = { onMoveBook(bm) },
                                     onRemove = { onRemoveBook(bm) }
                                 )
                                 if (idx < books.lastIndex) {
-                                    AppleDivider(indent = 76.dp)
+                                    AppleDivider(indent = if (selectionMode) 110.dp else 76.dp)
                                 }
                             }
                         }

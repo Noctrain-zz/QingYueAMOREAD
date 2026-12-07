@@ -143,4 +143,23 @@ object FavoriteCollectionOrganizer {
         if (hasDuplicate) return "已存在同名文件夹"
         return null
     }
+
+    fun buildBatchSelectionSummary(authorCount: Int, bookCount: Int): String {
+        val parts = buildList {
+            if (authorCount > 0) add("$authorCount 位作者")
+            if (bookCount > 0) add("$bookCount 本书")
+        }
+        return parts.joinToString(" · ")
+    }
+
+    fun isAllSelected(
+        selectedAuthorKeys: Set<String>,
+        selectedBookIds: Set<String>,
+        visibleAuthorKeys: Collection<String>,
+        visibleBookIds: Collection<String>
+    ): Boolean {
+        if (visibleAuthorKeys.isEmpty() && visibleBookIds.isEmpty()) return false
+        return visibleAuthorKeys.all { it in selectedAuthorKeys } &&
+            visibleBookIds.all { it in selectedBookIds }
+    }
 }

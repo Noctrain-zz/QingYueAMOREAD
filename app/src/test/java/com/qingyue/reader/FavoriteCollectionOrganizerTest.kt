@@ -141,4 +141,32 @@ class FavoriteCollectionOrganizerTest {
             FavoriteCollectionOrganizer.buildPickerPrimaryActionLabel(true, 1L, null, folders)
         )
     }
+
+    @Test
+    fun batchSelectionHelpers_formatSummaryAndDetectAllSelected() {
+        assertEquals("", FavoriteCollectionOrganizer.buildBatchSelectionSummary(0, 0))
+        assertEquals("2 位作者", FavoriteCollectionOrganizer.buildBatchSelectionSummary(2, 0))
+        assertEquals("3 本书", FavoriteCollectionOrganizer.buildBatchSelectionSummary(0, 3))
+        assertEquals("2 位作者 · 3 本书", FavoriteCollectionOrganizer.buildBatchSelectionSummary(2, 3))
+
+        val visibleAuthors = listOf("a1", "a2")
+        val visibleBooks = listOf("b1", "b2")
+        assertEquals(
+            false,
+            FavoriteCollectionOrganizer.isAllSelected(emptySet(), emptySet(), emptyList(), emptyList())
+        )
+        assertEquals(
+            false,
+            FavoriteCollectionOrganizer.isAllSelected(setOf("a1"), setOf("b1", "b2"), visibleAuthors, visibleBooks)
+        )
+        assertEquals(
+            true,
+            FavoriteCollectionOrganizer.isAllSelected(
+                setOf("a1", "a2", "extra"),
+                setOf("b1", "b2"),
+                visibleAuthors,
+                visibleBooks
+            )
+        )
+    }
 }

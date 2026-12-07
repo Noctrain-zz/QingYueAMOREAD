@@ -53,6 +53,9 @@ interface BookmarkDao {
     @Query("DELETE FROM bookmarks WHERE bookId = :bookId")
     suspend fun deleteByBookId(bookId: String)
 
+    @Query("DELETE FROM bookmarks WHERE bookId IN (:bookIds)")
+    suspend fun deleteByBookIds(bookIds: List<String>)
+
     @Query("UPDATE bookmarks SET folderId = :folderId WHERE bookId = :bookId")
     suspend fun updateFolderId(bookId: String, folderId: Long?)
 
@@ -85,6 +88,9 @@ interface FavoriteAuthorDao {
 
     @Query("DELETE FROM favorite_authors WHERE authorKey = :authorKey")
     suspend fun deleteByKey(authorKey: String)
+
+    @Query("DELETE FROM favorite_authors WHERE authorKey IN (:authorKeys)")
+    suspend fun deleteByKeys(authorKeys: List<String>)
 
     @Query("UPDATE favorite_authors SET bookCount = :bookCount WHERE authorKey = :authorKey")
     suspend fun updateBookCount(authorKey: String, bookCount: Int)

@@ -1132,7 +1132,7 @@ class BookRepository(
     }
 
     suspend fun assignItemsToFolder(
-        folderId: Long,
+        folderId: Long?,
         bookIds: Collection<String>,
         authorKeys: Collection<String>
     ) {
@@ -1145,6 +1145,23 @@ class BookRepository(
             }
             if (cleanAuthors.isNotEmpty()) {
                 favoriteAuthorDao.updateFolderIds(cleanAuthors, folderId)
+            }
+        }
+    }
+
+    suspend fun removeFavoritesBatch(
+        bookIds: Collection<String>,
+        authorKeys: Collection<String>
+    ) {
+        val cleanBooks = bookIds.filter { it.isNotBlank() }.distinct()
+        val cleanAuthors = authorKeys.filter { it.isNotBlank() }.distinct()
+        if (cleanBooks.isEmpty() && cleanAuthors.isEmpty()) return
+        db.withTransaction {
+            if (cleanBooks.isNotEmpty()) {
+                bookmarkDao.deleteByBookIds(cleanBooks)
+            }
+            if (cleanAuthors.isNotEmpty()) {
+                favoriteAuthorDao.deleteByKeys(cleanAuthors)
             }
         }
     }
