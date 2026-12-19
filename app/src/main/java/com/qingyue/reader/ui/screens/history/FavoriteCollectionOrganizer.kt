@@ -36,6 +36,16 @@ object FavoriteCollectionOrganizer {
     const val MAX_FOLDER_NAME_LENGTH = 24
     const val DEFAULT_COLLECTION_LABEL = "默认收藏"
 
+    fun resolveInitialPickerFolderId(
+        isAlreadyFavorited: Boolean,
+        currentFolderId: Long?,
+        lastSelectedFolderId: Long?,
+        folders: List<FavoriteFolderEntity>
+    ): Long? {
+        val candidate = if (isAlreadyFavorited) currentFolderId else lastSelectedFolderId
+        return candidate?.takeIf { id -> folders.any { it.id == id } }
+    }
+
     fun resolveFolderDisplayName(
         folderId: Long?,
         folders: List<FavoriteFolderEntity>

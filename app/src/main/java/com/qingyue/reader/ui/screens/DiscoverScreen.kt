@@ -34,9 +34,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,8 +65,10 @@ import com.qingyue.reader.ui.components.AppleBookCover
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleErrorView
 import com.qingyue.reader.ui.components.AppleInsetGroupedCard
+import com.qingyue.reader.ui.components.AppleScrollToTopButton
 import com.qingyue.reader.ui.components.AppleLoadingView
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -137,6 +141,7 @@ class DiscoverViewModel(private val repository: BookRepository) : ViewModel() {
                     }
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
                     _uiState.update {
                         it.copy(
                             isLoading = false,
@@ -181,6 +186,13 @@ fun DiscoverScreen(
     val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
     val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val showScrollToTop by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex >= 3 ||
+                (listState.firstVisibleItemIndex >= 2 && listState.firstVisibleItemScrollOffset > 200)
+        }
+    }
     var lastHandledScrollTopSignal by rememberSaveable { mutableIntStateOf(scrollToTopSignal) }
     var lastHandledVerifyVersion by rememberSaveable { mutableIntStateOf(verificationVersion) }
 
@@ -195,7 +207,7 @@ fun DiscoverScreen(
     LaunchedEffect(verificationVersion) {
         if (verificationVersion != lastHandledVerifyVersion) {
             lastHandledVerifyVersion = verificationVersion
-            if (activeKind != null && activeBaseUrl != null && uiState.homeData == null) {
+            if (activeKind != null && activeBaseUrl != null && (uiState.homeData == null || uiState.errorMessage != null)) {
                 discoverViewModel.refresh(activeKind, activeBaseUrl)
             }
         }
@@ -239,7 +251,7 @@ fun DiscoverScreen(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = bottomInsetPadding + 20.dp)
+                        contentPadding = PaddingValues(bottom = bottomInsetPadding + 74.dp)
                     ) {
                         item {
                             Row(
@@ -260,6 +272,47 @@ fun DiscoverScreen(
                                         contentDescription = "刷新",
                                         tint = colors.secondaryText
                                     )
+                                }
+                            }
+                        }
+
+                        if (uiState.errorMessage != null) {
+                            item(key = "discover_refresh_error") {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.card
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "刷新失败：${uiState.errorMessage}",
+                                            color = colors.accent,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (uiState.isChallengeError || uiState.errorMessage?.contains("人机验证") == true) {
+                                            TextButton(
+                                                onClick = { repository.requestManualVerification(activeBaseUrl.orEmpty()) }
+                                            ) {
+                                                Text("去验证", color = colors.accent, fontSize = 12.5.sp)
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = { discoverViewModel.refresh(resolvedKind, activeBaseUrl.orEmpty()) }
+                                        ) {
+                                            Text("重试", color = colors.accentBlue, fontSize = 12.5.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -516,6 +569,14 @@ fun DiscoverScreen(
                             }
                         }
                     }
+
+                    AppleScrollToTopButton(
+                        visible = showScrollToTop,
+                        onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 18.dp, bottom = bottomInsetPadding + 14.dp)
+                    )
                 }
             }
         }
@@ -638,9 +699,9 @@ private fun CompactBookRow(
                 fontSize = 13.sp,
                 maxLines = 1,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(6.dp))
                     .clickable(onClick = onAuthorClick)
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
             )
         }
         Spacer(modifier = Modifier.width(4.dp))
@@ -724,9 +785,9 @@ fun UpdateBookRow(
                         fontSize = 12.sp,
                         maxLines = 1,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable { onAuthorClick(book.authorId, book.author) }
-                            .padding(vertical = 1.dp)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                 } else {
                     Text(

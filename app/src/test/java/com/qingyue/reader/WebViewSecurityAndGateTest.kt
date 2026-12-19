@@ -46,6 +46,23 @@ class WebViewSecurityAndGateTest {
     }
 
     @Test
+    fun isSameOrSubHost_blocksPublicSuffixAndSingleLabelReverseBypass() {
+        assertTrue(WebViewHtmlFetcher.isSameOrSubHost("example.com", "www.example.com"))
+        assertTrue(WebViewHtmlFetcher.isSameOrSubHost("example.com", "m.example.com"))
+        assertTrue(WebViewHtmlFetcher.isSameOrSubHost("m.example.com", "www.example.com"))
+        assertTrue(WebViewHtmlFetcher.isSameOrSubHost("www.example.com", "m.example.com"))
+        assertTrue(WebViewHtmlFetcher.isSameOrSubHost("cdn.example.com", "www.example.com"))
+        assertTrue(WebViewHtmlFetcher.isSameOrSubHost("sub.novel.example.com", "novel.example.com"))
+
+        assertFalse(WebViewHtmlFetcher.isSameOrSubHost("com", "m.example.com"))
+        assertFalse(WebViewHtmlFetcher.isSameOrSubHost("co.uk", "m.co.uk"))
+        assertFalse(WebViewHtmlFetcher.isSameOrSubHost("evil.co.uk", "m.co.uk"))
+        assertFalse(WebViewHtmlFetcher.isSameOrSubHost("pages.dev", "m.pages.dev"))
+        assertFalse(WebViewHtmlFetcher.isSameOrSubHost("evil.pages.dev", "m.pages.dev"))
+        assertFalse(WebViewHtmlFetcher.isSameOrSubHost("example.com", "sub.example.com"))
+    }
+
+    @Test
     fun navigationGate_allowsConcurrentReadsAndSerializesExclusiveNavigation() = runBlocking {
         val gate = WebViewNavigationGate(maxConcurrentFetches = 4)
         val activeReads = AtomicInteger(0)

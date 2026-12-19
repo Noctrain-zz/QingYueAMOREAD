@@ -11,6 +11,12 @@ interface ReadingHistoryDao {
     @Query("SELECT * FROM reading_history ORDER BY lastReadAt DESC")
     fun observeAll(): Flow<List<ReadingHistoryEntity>>
 
+    @Query("SELECT * FROM reading_history ORDER BY lastReadAt DESC")
+    suspend fun getAll(): List<ReadingHistoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<ReadingHistoryEntity>)
+
     @Query("SELECT * FROM reading_history ORDER BY lastReadAt DESC LIMIT 1")
     fun observeLatest(): Flow<ReadingHistoryEntity?>
 
@@ -34,6 +40,12 @@ interface ReadingHistoryDao {
 interface BookmarkDao {
     @Query("SELECT * FROM bookmarks ORDER BY addedAt DESC")
     fun observeAll(): Flow<List<BookmarkEntity>>
+
+    @Query("SELECT * FROM bookmarks ORDER BY addedAt DESC")
+    suspend fun getAll(): List<BookmarkEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<BookmarkEntity>)
 
     @Query("SELECT * FROM bookmarks WHERE bookId = :bookId LIMIT 1")
     fun observeByBookId(bookId: String): Flow<BookmarkEntity?>
@@ -70,6 +82,12 @@ interface BookmarkDao {
 interface FavoriteAuthorDao {
     @Query("SELECT * FROM favorite_authors ORDER BY addedAt DESC")
     fun observeAll(): Flow<List<FavoriteAuthorEntity>>
+
+    @Query("SELECT * FROM favorite_authors ORDER BY addedAt DESC")
+    suspend fun getAll(): List<FavoriteAuthorEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<FavoriteAuthorEntity>)
 
     @Query("SELECT * FROM favorite_authors WHERE authorKey = :authorKey LIMIT 1")
     fun observeByKey(authorKey: String): Flow<FavoriteAuthorEntity?>
@@ -110,6 +128,9 @@ interface FavoriteFolderDao {
     @Query("SELECT * FROM favorite_folders ORDER BY sortOrder ASC, createdAt DESC")
     fun observeAll(): Flow<List<FavoriteFolderEntity>>
 
+    @Query("SELECT * FROM favorite_folders ORDER BY sortOrder ASC, createdAt DESC")
+    suspend fun getAll(): List<FavoriteFolderEntity>
+
     @Query("SELECT * FROM favorite_folders WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): FavoriteFolderEntity?
 
@@ -131,21 +152,42 @@ interface ChapterCacheDao {
     @Query("SELECT * FROM chapter_cache WHERE cacheKey = :cacheKey LIMIT 1")
     suspend fun getByKey(cacheKey: String): ChapterCacheEntity?
 
+    @Query("SELECT * FROM chapter_cache WHERE chapterId = :chapterId ORDER BY pinned DESC, cachedAt DESC LIMIT 1")
+    suspend fun getByChapterId(chapterId: String): ChapterCacheEntity?
+
+    @Query("SELECT DISTINCT chapterId FROM chapter_cache WHERE bookId = :bookId")
+    fun observeCachedChapterIds(bookId: String): Flow<List<String>>
+
+    @Query("SELECT DISTINCT chapterId FROM chapter_cache WHERE bookId = :bookId")
+    suspend fun getCachedChapterIds(bookId: String): List<String>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM chapter_cache WHERE chapterId = :chapterId AND pinned = 1)")
+    suspend fun hasPinnedByChapterId(chapterId: String): Boolean
+
+    @Query("UPDATE chapter_cache SET pinned = 1 WHERE bookId = :bookId AND chapterId IN (:chapterIds)")
+    suspend fun pinChapters(bookId: String, chapterIds: List<String>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ChapterCacheEntity)
 
     @Query("SELECT COUNT(*) FROM chapter_cache")
     fun observeCount(): Flow<Int>
 
+    @Query("SELECT COUNT(*) FROM chapter_cache WHERE pinned = 1")
+    fun observePinnedCount(): Flow<Int>
+
     @Query("UPDATE chapter_cache SET cachedAt = :now WHERE cacheKey = :cacheKey")
     suspend fun touch(cacheKey: String, now: Long)
 
     @Query(
-        "DELETE FROM chapter_cache WHERE cacheKey NOT IN (" +
-            "SELECT cacheKey FROM chapter_cache ORDER BY cachedAt DESC LIMIT :maxCount" +
+        "DELETE FROM chapter_cache WHERE pinned = 0 AND cacheKey NOT IN (" +
+            "SELECT cacheKey FROM chapter_cache WHERE pinned = 0 ORDER BY cachedAt DESC LIMIT :maxCount" +
             ")"
     )
     suspend fun trimToLimit(maxCount: Int = 250)
+
+    @Query("DELETE FROM chapter_cache WHERE pinned = 0")
+    suspend fun clearUnpinned()
 
     @Query("DELETE FROM chapter_cache")
     suspend fun clearAll()
@@ -158,6 +200,15 @@ interface ChapterCacheDao {
 interface ReadChapterDao {
     @Query("SELECT chapterId FROM read_chapters WHERE bookId = :bookId")
     fun observeReadChapterIds(bookId: String): Flow<List<String>>
+
+    @Query("SELECT * FROM read_chapters WHERE bookId = :bookId")
+    suspend fun getForBook(bookId: String): List<ReadChapterEntity>
+
+    @Query("SELECT * FROM read_chapters")
+    suspend fun getAll(): List<ReadChapterEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<ReadChapterEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ReadChapterEntity)
@@ -173,6 +224,12 @@ interface ReadChapterDao {
 interface ChapterBookmarkDao {
     @Query("SELECT * FROM chapter_bookmarks WHERE bookId = :bookId ORDER BY chapterIndex ASC, addedAt DESC")
     fun observeForBook(bookId: String): Flow<List<ChapterBookmarkEntity>>
+
+    @Query("SELECT * FROM chapter_bookmarks ORDER BY bookId ASC, chapterIndex ASC")
+    suspend fun getAll(): List<ChapterBookmarkEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<ChapterBookmarkEntity>)
 
     @Query("SELECT EXISTS(SELECT 1 FROM chapter_bookmarks WHERE bookId = :bookId AND chapterId = :chapterId)")
     fun observeIsBookmarked(bookId: String, chapterId: String): Flow<Boolean>

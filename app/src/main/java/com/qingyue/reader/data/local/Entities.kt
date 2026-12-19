@@ -66,7 +66,10 @@ data class FavoriteAuthorEntity(
 
 @Entity(
     tableName = "chapter_cache",
-    indices = [Index(value = ["cachedAt"], name = "index_chapter_cache_cachedAt")]
+    indices = [
+        Index(value = ["cachedAt"], name = "index_chapter_cache_cachedAt"),
+        Index(value = ["bookId"], name = "index_chapter_cache_bookId")
+    ]
 )
 data class ChapterCacheEntity(
     @PrimaryKey val cacheKey: String,
@@ -77,7 +80,8 @@ data class ChapterCacheEntity(
     val prevChapterId: String?,
     val nextChapterId: String?,
     val serializedParagraphs: String,
-    val cachedAt: Long
+    val cachedAt: Long,
+    val pinned: Boolean = false
 )
 
 @Entity(

@@ -7,6 +7,7 @@ import com.qingyue.reader.data.model.BookDetail
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.screens.reader.ReaderCatalogTracker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,13 +83,17 @@ data class BookDetailUiState(
     val catalogTracker: ReaderCatalogTracker = ReaderCatalogTracker(),
     val selectedCatalogPage: Int = 1,
     val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
     val isLoadingCatalogPage: Boolean = false,
+    val catalogPageError: String? = null,
+    val isCatalogPageChallengeError: Boolean = false,
     val errorMessage: String? = null,
     val isChallengeError: Boolean = false,
     val reverseOrder: Boolean = false,
     val selectedCatalogTab: Int = 0,
     val introExpanded: Boolean = false,
-    val pendingChapterScrollIndex: Int? = null
+    val pendingChapterScrollIndex: Int? = null,
+    val refreshErrorMessage: String? = null
 )
 
 class BookDetailViewModel internal constructor(
@@ -124,29 +129,56 @@ class BookDetailViewModel internal constructor(
 
     fun retryInitial() {
         hasInitialized = true
-        loadInitial()
+        loadInitial(forceRefresh = false)
+    }
+
+    fun refresh() {
+        if (_uiState.value.isRefreshing || _uiState.value.isLoading) return
+        hasInitialized = true
+        loadInitial(forceRefresh = true)
+    }
+
+    fun clearRefreshError() {
+        _uiState.update { it.copy(refreshErrorMessage = null) }
     }
 
     fun onVerificationUpdated() {
         val state = _uiState.value
         if (state.detail == null && state.errorMessage != null) {
-            loadInitial()
+            loadInitial(forceRefresh = false)
+        } else if (state.catalogPageError != null) {
+            selectCatalogPage(state.selectedCatalogPage, forceRetry = true)
+        } else if (state.refreshErrorMessage != null) {
+            refresh()
         }
     }
 
-    private fun loadInitial() {
+    private fun loadInitial(forceRefresh: Boolean = false) {
         loadJob?.cancel()
+        pageJob?.cancel()
+        val hasExisting = _uiState.value.detail != null
         _uiState.update {
-            it.copy(
-                isLoading = true,
-                errorMessage = null,
-                isChallengeError = false
-            )
+            if (forceRefresh && hasExisting) {
+                it.copy(
+                    isRefreshing = true,
+                    isLoadingCatalogPage = false,
+                    refreshErrorMessage = null
+                )
+            } else {
+                it.copy(
+                    isLoading = true,
+                    isRefreshing = false,
+                    isLoadingCatalogPage = false,
+                    errorMessage = null,
+                    isChallengeError = false,
+                    refreshErrorMessage = null
+                )
+            }
         }
         loadJob = vmScope.launch {
-            runCatching { dataSource.getBookDetail(bookId, 1) }
+            runCatching { dataSource.getBookDetail(bookId, 1, forceRefresh = forceRefresh) }
                 .onSuccess { d ->
-                    val cached = dataSource.getCachedBookCatalogPages(bookId)
+                    val cached = if (forceRefresh) emptyMap() else dataSource.getCachedBookCatalogPages(bookId)
                     val tracker = if (cached.isNotEmpty()) {
                         ReaderCatalogTracker().seedFromCachedDetails(cached)
                     } else {
@@ -162,37 +194,61 @@ class BookDetailViewModel internal constructor(
                         it.copy(
                             detail = d,
                             catalogTracker = tracker,
-                            selectedCatalogPage = d.currentPage,
+                            selectedCatalogPage = if (forceRefresh && it.reverseOrder && tracker.totalPages > 1) {
+                                tracker.totalPages
+                            } else {
+                                d.currentPage
+                            },
                             isLoading = false,
+                            isRefreshing = false,
                             errorMessage = null,
-                            isChallengeError = false
+                            isChallengeError = false,
+                            catalogPageError = null,
+                            isCatalogPageChallengeError = false,
+                            refreshErrorMessage = null
                         )
+                    }
+                    if (forceRefresh && _uiState.value.reverseOrder && tracker.totalPages > 1) {
+                        selectCatalogPage(tracker.totalPages, forceRetry = true)
                     }
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
                     val challenge = err is SiteClient.ChallengeRequiredException ||
                         err.message?.contains("人机验证") == true
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            isChallengeError = challenge,
-                            errorMessage = err.message ?: "加载书籍详情失败"
-                        )
+                    val msg = err.message ?: "加载书籍详情失败"
+                    _uiState.update { cur ->
+                        if (cur.detail != null && forceRefresh) {
+                            cur.copy(
+                                isRefreshing = false,
+                                isChallengeError = challenge,
+                                refreshErrorMessage = msg
+                            )
+                        } else {
+                            cur.copy(
+                                isLoading = false,
+                                isRefreshing = false,
+                                isChallengeError = challenge,
+                                errorMessage = msg
+                            )
+                        }
                     }
                 }
         }
     }
 
-    fun selectCatalogPage(page: Int, scrollLocalIdx: Int? = null) {
+    fun selectCatalogPage(page: Int, scrollLocalIdx: Int? = null, forceRetry: Boolean = false) {
         val state = _uiState.value
         val tracker = state.catalogTracker
         val safePage = page.coerceIn(1, tracker.totalPages.coerceAtLeast(1))
-        if (tracker.loadedPages.containsKey(safePage)) {
+        if (!forceRetry && tracker.loadedPages.containsKey(safePage)) {
             pageJob?.cancel()
             _uiState.update {
                 it.copy(
                     selectedCatalogPage = safePage,
                     isLoadingCatalogPage = false,
+                    catalogPageError = null,
+                    isCatalogPageChallengeError = false,
                     pendingChapterScrollIndex = scrollLocalIdx ?: it.pendingChapterScrollIndex
                 )
             }
@@ -203,12 +259,14 @@ class BookDetailViewModel internal constructor(
             _uiState.update {
                 it.copy(
                     selectedCatalogPage = safePage,
-                    isLoadingCatalogPage = true
+                    isLoadingCatalogPage = true,
+                    catalogPageError = null,
+                    isCatalogPageChallengeError = false
                 )
             }
             val explicitUrl = _uiState.value.catalogTracker.pageUrlFor(safePage)
             runCatching {
-                dataSource.getBookDetail(bookId, safePage, explicitUrl)
+                dataSource.getBookDetail(bookId, safePage, explicitUrl, forceRefresh = forceRetry)
             }.onSuccess { nextDetail ->
                 _uiState.update { cur ->
                     val updatedTracker = cur.catalogTracker.withPage(
@@ -221,11 +279,22 @@ class BookDetailViewModel internal constructor(
                     cur.copy(
                         catalogTracker = updatedTracker,
                         isLoadingCatalogPage = false,
+                        catalogPageError = null,
+                        isCatalogPageChallengeError = false,
                         pendingChapterScrollIndex = scrollLocalIdx ?: cur.pendingChapterScrollIndex
                     )
                 }
-            }.onFailure {
-                _uiState.update { it.copy(isLoadingCatalogPage = false) }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val challenge = err is SiteClient.ChallengeRequiredException ||
+                    err.message?.contains("人机验证") == true
+                _uiState.update {
+                    it.copy(
+                        isLoadingCatalogPage = false,
+                        catalogPageError = err.message ?: "第 $safePage 页目录加载失败",
+                        isCatalogPageChallengeError = challenge
+                    )
+                }
             }
         }
     }

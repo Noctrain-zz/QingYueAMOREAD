@@ -211,4 +211,54 @@ class BookDetailViewModelTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun selectCatalogPage_recordsErrorOnFailureAndRecoversOnVerificationUpdate() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val ds = FakeBookDetailDataSource()
+            ds.pages[1] = makeDetail(1, 2, listOf("ch1", "ch2"))
+            ds.pages[2] = makeDetail(2, 2, listOf("ch3", "ch4"))
+
+            val vm = BookDetailViewModel(ds, "book_1", scope)
+            vm.initialize()
+            assertNotNull(vm.uiState.value.detail)
+
+            ds.nextError = SiteClient.ChallengeRequiredException(
+                challengeUrl = "https://source.example.com/book/1/2",
+                host = "source.example.com"
+            )
+            vm.selectCatalogPage(2)
+            assertEquals(2, vm.uiState.value.selectedCatalogPage)
+            assertNotNull(vm.uiState.value.catalogPageError)
+            assertTrue(vm.uiState.value.isCatalogPageChallengeError)
+
+            vm.onVerificationUpdated()
+            assertNull(vm.uiState.value.catalogPageError)
+            assertFalse(vm.uiState.value.isCatalogPageChallengeError)
+            assertEquals(listOf("ch3", "ch4"), vm.uiState.value.catalogTracker.loadedPages[2]?.map { it.chapterId })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun refresh_forceRefreshesFirstPageAndUpdatesDetail() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val ds = FakeBookDetailDataSource()
+            ds.pages[1] = makeDetail(1, 1, listOf("ch1", "ch2"))
+
+            val vm = BookDetailViewModel(ds, "book_1", scope)
+            vm.initialize()
+            assertEquals(2, vm.uiState.value.catalogTracker.chapters.size)
+
+            ds.pages[1] = makeDetail(1, 1, listOf("ch1", "ch2", "ch3"))
+            vm.refresh()
+            assertEquals(3, vm.uiState.value.catalogTracker.chapters.size)
+            assertFalse(vm.uiState.value.isRefreshing)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

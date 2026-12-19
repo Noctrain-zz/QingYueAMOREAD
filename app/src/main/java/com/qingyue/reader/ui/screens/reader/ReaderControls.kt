@@ -1,9 +1,12 @@
 package com.qingyue.reader.ui.screens.reader
 
+import android.content.Context
+import android.os.BatteryManager
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +28,12 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
@@ -39,6 +47,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +69,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingyue.reader.data.model.ReaderTheme
 import com.qingyue.reader.ui.theme.ReaderPalette
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun ReaderTopBar(
@@ -75,7 +91,13 @@ fun ReaderTopBar(
     Surface(
         color = palette.barBackground,
         shadowElevation = 4.dp,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -158,6 +180,12 @@ fun ReaderBottomControls(
     readerTheme: ReaderTheme,
     fontSizeSp: Float,
     lineHeightMultiplier: Float,
+    readerBrightness: Float,
+    keepScreenOn: Boolean,
+    tapToScrollEnabled: Boolean,
+    volumeKeyPagingEnabled: Boolean,
+    isAutoScrolling: Boolean,
+    isCachingOffline: Boolean,
     prevChapterId: String?,
     nextChapterId: String?,
     palette: ReaderPalette,
@@ -165,6 +193,13 @@ fun ReaderBottomControls(
     onSelectTheme: (ReaderTheme) -> Unit,
     onChangeFontSize: (Float) -> Unit,
     onChangeLineHeight: (Float) -> Unit,
+    onPreviewBrightness: (Float?) -> Unit = {},
+    onChangeBrightness: (Float) -> Unit,
+    onToggleKeepScreenOn: () -> Unit,
+    onToggleTapToScroll: () -> Unit,
+    onToggleVolumeKeyPaging: () -> Unit,
+    onToggleAutoScroll: () -> Unit,
+    onCacheUpcomingChapters: () -> Unit,
     onPrevChapter: (String) -> Unit,
     onOpenToc: () -> Unit,
     onNextChapter: (String) -> Unit
@@ -173,14 +208,20 @@ fun ReaderBottomControls(
         color = palette.barBackground,
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
         shadowElevation = 12.dp,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(11.dp)
         ) {
             if (chRowCount > 3) {
                 var isDragging by remember { mutableStateOf(false) }
@@ -203,7 +244,7 @@ fun ReaderBottomControls(
                             dragFraction = value
                         },
                         onValueChangeFinished = {
-                            val targetRow = (chStartIdx + ((chRowCount - 1) * dragFraction).toInt())
+                            val targetRow = (chStartIdx + ((chRowCount - 1) * dragFraction).roundToInt())
                                 .coerceIn(0, maxRowIndex.coerceAtLeast(0))
                             isDragging = false
                             onJumpToRow(targetRow)
@@ -218,11 +259,80 @@ fun ReaderBottomControls(
                             .height(28.dp)
                     )
                     Text(
-                        text = "${(shownFraction * 100f).toInt()}%",
+                        text = "${(shownFraction * 100f).roundToInt()}%",
                         color = palette.secondaryText,
                         fontSize = 12.sp,
                         textAlign = TextAlign.End,
-                        modifier = Modifier.width(34.dp)
+                        modifier = Modifier.width(36.dp)
+                    )
+                }
+            }
+
+            // 亮度调节 + 跟随系统（拖动时仅实时预览，松手后等待 DataStore 回流再释放预览值，消除闪回）
+            var draftBrightness by remember(readerBrightness) { mutableStateOf<Float?>(null) }
+            var isDraggingBrightness by remember { mutableStateOf(false) }
+            DisposableEffect(Unit) {
+                onDispose {
+                    if (isDraggingBrightness) {
+                        onPreviewBrightness(null)
+                    }
+                }
+            }
+            val effectiveBrightness = draftBrightness ?: readerBrightness
+            val isSystemBrightness = effectiveBrightness < 0f
+            val sliderBrightness = if (isSystemBrightness) 0.55f else effectiveBrightness.coerceIn(0.02f, 1f)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Brightness6,
+                    contentDescription = "亮度",
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(16.dp)
+                )
+                Slider(
+                    value = sliderBrightness,
+                    onValueChange = { value ->
+                        val clamped = value.coerceIn(0.02f, 1f)
+                        isDraggingBrightness = true
+                        draftBrightness = clamped
+                        onPreviewBrightness(clamped)
+                    },
+                    onValueChangeFinished = {
+                        val committed = draftBrightness
+                        isDraggingBrightness = false
+                        if (committed != null) {
+                            onChangeBrightness(committed)
+                        }
+                    },
+                    valueRange = 0.02f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = palette.text,
+                        activeTrackColor = if (isSystemBrightness) palette.secondaryText.copy(alpha = 0.55f) else palette.text,
+                        inactiveTrackColor = palette.controlPill
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (isSystemBrightness) palette.text else palette.controlPill)
+                        .clickable {
+                            val target = if (isSystemBrightness) 0.55f else -1f
+                            isDraggingBrightness = false
+                            draftBrightness = target
+                            onChangeBrightness(target)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "跟随系统",
+                        color = if (isSystemBrightness) palette.background else palette.text,
+                        fontSize = 11.sp
                     )
                 }
             }
@@ -321,6 +431,41 @@ fun ReaderBottomControls(
                 }
             }
 
+            // 阅读增强快捷开关行
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ReaderToggleChip(
+                    label = "常亮",
+                    active = keepScreenOn,
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleKeepScreenOn
+                )
+                ReaderToggleChip(
+                    label = "点屏翻页",
+                    active = tapToScrollEnabled,
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleTapToScroll
+                )
+                ReaderToggleChip(
+                    label = "音量翻页",
+                    active = volumeKeyPagingEnabled,
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleVolumeKeyPaging
+                )
+                ReaderToggleChip(
+                    label = if (isAutoScrolling) "滚动中" else "自动阅读",
+                    active = isAutoScrolling,
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleAutoScroll
+                )
+            }
+
             HorizontalDivider(thickness = 0.5.dp, color = palette.divider)
 
             Row(
@@ -335,7 +480,7 @@ fun ReaderBottomControls(
                     Text(
                         text = "上一章",
                         color = if (prevChapterId != null) palette.text else palette.secondaryText.copy(alpha = 0.4f),
-                        fontSize = 14.sp
+                        fontSize = 13.5.sp
                     )
                 }
 
@@ -344,13 +489,32 @@ fun ReaderBottomControls(
                         imageVector = Icons.AutoMirrored.Rounded.List,
                         contentDescription = null,
                         tint = palette.text,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
                     Text(
                         text = "目录",
                         color = palette.text,
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                TextButton(
+                    onClick = onCacheUpcomingChapters,
+                    enabled = !isCachingOffline
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = if (isCachingOffline) palette.secondaryText else palette.text,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = if (isCachingOffline) "缓存中" else "缓存后续",
+                        color = if (isCachingOffline) palette.secondaryText else palette.text,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -362,9 +526,123 @@ fun ReaderBottomControls(
                     Text(
                         text = "下一章",
                         color = if (nextChapterId != null) palette.text else palette.secondaryText.copy(alpha = 0.4f),
-                        fontSize = 14.sp
+                        fontSize = 13.5.sp
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderToggleChip(
+    label: String,
+    active: Boolean,
+    palette: ReaderPalette,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) palette.text else palette.controlPill)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (active) palette.background else palette.text,
+            fontSize = 11.5.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+fun AutoScrollControlBar(
+    speedLevel: Int,
+    isPaused: Boolean,
+    palette: ReaderPalette,
+    onTogglePause: () -> Unit,
+    onSlower: () -> Unit,
+    onFaster: () -> Unit,
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = CircleShape,
+        color = palette.barBackground.copy(alpha = 0.96f),
+        shadowElevation = 8.dp,
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(bottom = 36.dp)
+            .border(0.7.dp, palette.divider, CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            IconButton(
+                onClick = onTogglePause,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                    contentDescription = if (isPaused) "继续自动阅读" else "暂停自动阅读",
+                    tint = palette.text,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.controlPill)
+                    .clickable(enabled = speedLevel > 1, onClick = onSlower)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "慢",
+                    color = if (speedLevel > 1) palette.text else palette.secondaryText.copy(alpha = 0.4f),
+                    fontSize = 11.5.sp
+                )
+            }
+            Text(
+                text = "速度 $speedLevel",
+                color = palette.text,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.controlPill)
+                    .clickable(enabled = speedLevel < 5, onClick = onFaster)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "快",
+                    color = if (speedLevel < 5) palette.text else palette.secondaryText.copy(alpha = 0.4f),
+                    fontSize = 11.5.sp
+                )
+            }
+            IconButton(
+                onClick = onExit,
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "退出自动阅读",
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }
@@ -378,10 +656,34 @@ fun ReaderFooterStrip(
     progressLabel: String,
     palette: ReaderPalette
 ) {
+    val context = LocalContext.current
+    val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    var clockAndBattery by remember { mutableStateOf("") }
+
+    LaunchedEffect(visible) {
+        if (!visible) return@LaunchedEffect
+        while (true) {
+            val timeText = timeFormatter.format(Date())
+            val batteryPct = runCatching {
+                val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 1..100 }
+            }.getOrNull()
+            clockAndBattery = if (batteryPct != null) "$timeText · $batteryPct%" else timeText
+            delay(30_000L)
+        }
+    }
+
     val footerAlpha by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
         label = "readerFooterAlpha"
     )
+    val rightText = remember(clockAndBattery, progressLabel, isLoadingSubPages) {
+        listOf(
+            if (isLoadingSubPages) "补全分页" else "",
+            progressLabel,
+            clockAndBattery
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -396,11 +698,7 @@ fun ReaderFooterStrip(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (isLoadingSubPages && cleanChapterTitle.isNotEmpty()) {
-                    "$cleanChapterTitle · 正在补全分页"
-                } else {
-                    cleanChapterTitle
-                },
+                text = cleanChapterTitle,
                 color = palette.secondaryText.copy(alpha = 0.72f),
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -409,9 +707,10 @@ fun ReaderFooterStrip(
             )
             Spacer(modifier = Modifier.width(12.dp))
             Text(
-                text = progressLabel,
+                text = rightText,
                 color = palette.secondaryText.copy(alpha = 0.72f),
-                fontSize = 11.sp
+                fontSize = 11.sp,
+                maxLines = 1
             )
         }
     }

@@ -5,6 +5,8 @@ import android.os.SystemClock
 import android.webkit.WebSettings
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.qingyue.reader.data.local.AppDatabase
 import com.qingyue.reader.data.local.UserPreferencesRepository
 import com.qingyue.reader.data.remote.SiteClient
@@ -73,13 +75,30 @@ class QingYueApplication : Application(), ImageLoaderFactory {
         }
     }
 
+    fun onHostStopped() {
+        if (::siteClient.isInitialized) {
+            siteClient.webViewHtmlFetcher?.onAppBackground()
+        }
+    }
+
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .okHttpClient(siteClient.okHttpClient)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.20)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(50L * 1024L * 1024L)
+                    .build()
+            }
             .components {
                 add(WebViewImageFetcher.Factory(siteClient, this@QingYueApplication))
             }
-            .crossfade(true)
+            .crossfade(false)
             .build()
     }
 }

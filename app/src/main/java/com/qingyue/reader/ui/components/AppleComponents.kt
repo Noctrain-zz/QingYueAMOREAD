@@ -1,9 +1,14 @@
 package com.qingyue.reader.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,12 +29,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -89,8 +97,11 @@ fun AppleBookCover(
     cornerRadius: Dp = 10.dp
 ) {
     val isPlaceholder = coverUrl.isNullOrBlank() || coverUrl.contains("jipin-default", ignoreCase = true)
-    val paletteIndex = (bookId.hashCode().absoluteValue) % CoverPalettes.size
+    val paletteIndex = (bookId.hashCode() and Int.MAX_VALUE) % CoverPalettes.size
     val (startColor, endColor) = CoverPalettes[paletteIndex]
+    var imageLoaded by remember(coverUrl) { mutableStateOf(false) }
+    var imageFailed by remember(coverUrl) { mutableStateOf(false) }
+    val showTextCover = isPlaceholder || !imageLoaded || imageFailed
 
     Box(
         modifier = modifier
@@ -107,14 +118,23 @@ fun AppleBookCover(
                 )
             )
     ) {
-        if (!isPlaceholder) {
+        if (!isPlaceholder && !imageFailed) {
             AsyncImage(
                 model = coverUrl,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                onSuccess = {
+                    imageLoaded = true
+                    imageFailed = false
+                },
+                onError = {
+                    imageLoaded = false
+                    imageFailed = true
+                },
                 modifier = Modifier.fillMaxSize()
             )
-        } else {
+        }
+        if (showTextCover) {
             // Subtle book spine highlight on the left edge
             Box(
                 modifier = Modifier
@@ -562,26 +582,43 @@ fun ApplePaginationBar(
                     OutlinedTextField(
                         value = pageInput,
                         onValueChange = { value ->
-                            pageInput = value.filter { it.isDigit() }
+                            pageInput = value.filter { it.isDigit() }.take(5)
                         },
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                val target = pageInput.toIntOrNull()?.coerceIn(1, maxOf(1, totalPages))
+                                showJumpDialog = false
+                                if (target != null && target != currentPage) {
+                                    onJumpToPage(target)
+                                }
+                            }
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
             },
             confirmButton = {
+                val parsedTarget = pageInput.toIntOrNull()
                 TextButton(
+                    enabled = parsedTarget != null && parsedTarget > 0,
                     onClick = {
-                        val target = pageInput.toIntOrNull()?.coerceIn(1, maxOf(1, totalPages))
+                        val target = parsedTarget?.coerceIn(1, maxOf(1, totalPages))
                         showJumpDialog = false
                         if (target != null && target != currentPage) {
                             onJumpToPage(target)
                         }
                     }
                 ) {
-                    Text("跳转", color = colors.accent)
+                    Text(
+                        "跳转",
+                        color = if (parsedTarget != null && parsedTarget > 0) colors.accent else colors.tertiaryText
+                    )
                 }
             },
             dismissButton = {
@@ -646,6 +683,39 @@ fun ApplePaginationBar(
                     imageVector = Icons.Rounded.ChevronRight,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun AppleScrollToTopButton(
+    visible: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalAppleColors.current
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn() + scaleIn(initialScale = 0.85f),
+        exit = fadeOut() + scaleOut(targetScale = 0.85f),
+        modifier = modifier
+    ) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = colors.card.copy(alpha = 0.96f),
+            shadowElevation = 6.dp,
+            border = androidx.compose.foundation.BorderStroke(0.6.dp, colors.separator),
+            modifier = Modifier.size(44.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.VerticalAlignTop,
+                    contentDescription = "回到顶部",
+                    tint = colors.accent,
+                    modifier = Modifier.size(21.dp)
                 )
             }
         }

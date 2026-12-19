@@ -80,6 +80,47 @@ data class ReaderCatalogTracker(
     fun hasChapter(chapterId: String): Boolean =
         chapterId.isNotBlank() && loadedPages.values.any { list -> list.any { it.chapterId == chapterId } }
 
+    fun adjacentChapterId(chapterId: String, delta: Int): String? {
+        if (chapterId.isBlank() || (delta != 1 && delta != -1) || loadedPages.isEmpty()) return null
+        val page = pageOfChapter(chapterId) ?: return null
+        val currentPageList = loadedPages[page].orEmpty()
+        val idx = currentPageList.indexOfFirst { it.chapterId == chapterId }
+        if (idx < 0) return null
+        val samePageTarget = idx + delta
+        if (samePageTarget in currentPageList.indices) {
+            return currentPageList[samePageTarget].chapterId
+        }
+        val neighborPage = page + delta
+        if (neighborPage < 1 || neighborPage > totalPages) return null
+        val neighborList = loadedPages[neighborPage] ?: return null
+        if (neighborList.isEmpty()) return null
+        return if (delta > 0) neighborList.first().chapterId else neighborList.last().chapterId
+    }
+
+    fun upcomingContiguousChapterIds(startChapterId: String, limit: Int = 20): List<String> {
+        if (startChapterId.isBlank() || limit <= 0 || loadedPages.isEmpty()) return emptyList()
+        val startPage = pageOfChapter(startChapterId) ?: return emptyList()
+        val startList = loadedPages[startPage].orEmpty()
+        val startIdx = startList.indexOfFirst { it.chapterId == startChapterId }
+        if (startIdx < 0) return emptyList()
+        val seen = LinkedHashSet<String>(limit)
+        for (i in startIdx until startList.size) {
+            seen.add(startList[i].chapterId)
+            if (seen.size >= limit) return seen.toList()
+        }
+        var nextPage = startPage + 1
+        while (seen.size < limit && nextPage <= totalPages) {
+            val pageList = loadedPages[nextPage] ?: break
+            if (pageList.isEmpty()) break
+            for (item in pageList) {
+                seen.add(item.chapterId)
+                if (seen.size >= limit) return seen.toList()
+            }
+            nextPage++
+        }
+        return seen.toList()
+    }
+
     fun pageOfChapter(chapterId: String): Int? {
         if (chapterId.isBlank() || loadedPages.isEmpty()) return null
         return loadedPages.keys.sorted().firstOrNull { page ->
@@ -156,8 +197,9 @@ data class ReaderCatalogTracker(
         isAutoChase: Boolean = false
     ): ReaderCatalogTracker {
         val safePage = page.coerceAtLeast(1)
+        val dedupedChapters = pageChapters.distinctBy { it.chapterId }
         val newPages = loadedPages.toMutableMap().apply {
-            this[safePage] = pageChapters
+            this[safePage] = dedupedChapters
         }
         val newNextUrls = pageNextUrls.toMutableMap().apply {
             this[safePage] = nextPageUrl
@@ -170,9 +212,9 @@ data class ReaderCatalogTracker(
         }
         val inferredTotal = maxOf(totalPages, reportedTotalPages, safePage)
         val newEstimate = when {
-            safePage == 1 && pageChapters.isNotEmpty() -> pageChapters.size
+            safePage == 1 && dedupedChapters.isNotEmpty() -> dedupedChapters.size
             pageSizeEstimate > 0 -> pageSizeEstimate
-            pageChapters.isNotEmpty() -> pageChapters.size
+            dedupedChapters.isNotEmpty() -> dedupedChapters.size
             else -> 0
         }
         return ReaderCatalogTracker(

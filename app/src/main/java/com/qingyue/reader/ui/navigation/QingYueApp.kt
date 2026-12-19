@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +62,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.qingyue.reader.QingYueApplication
 import com.qingyue.reader.data.local.UserPreferences
+import com.qingyue.reader.data.model.SiteSourceKind
+import com.qingyue.reader.data.model.SourceIds
 import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.BrandSplashOverlay
 import com.qingyue.reader.ui.components.CloudflareVerifyOverlay
@@ -81,14 +86,15 @@ private object Routes {
     const val SETTINGS = "settings"
     const val SEARCH = "search"
     const val BOOK_DETAIL = "book/{bookId}"
-    const val AUTHOR = "author?id={id}&name={name}"
+    const val AUTHOR = "author?id={id}&name={name}&source={source}"
     const val READER = "reader/{bookId}/{chapterId}?restore={restore}"
 
     fun bookDetail(bookId: String) = "book/${Uri.encode(bookId)}"
-    fun author(authorId: String?, authorName: String): String {
+    fun author(authorId: String?, authorName: String, sourceKind: SiteSourceKind? = null): String {
         val safeId = Uri.encode(authorId.orEmpty())
         val safeName = Uri.encode(authorName)
-        return "author?id=$safeId&name=$safeName"
+        val safeSource = Uri.encode(sourceKind?.id.orEmpty())
+        return "author?id=$safeId&name=$safeName&source=$safeSource"
     }
 
     fun reader(bookId: String, chapterId: String, restore: Boolean) =
@@ -113,7 +119,8 @@ fun QingYueApp(
     repository: BookRepository,
     showInitialSplash: Boolean = false
 ) {
-    val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
+    val prefsOrNull by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
+    val prefs = prefsOrNull ?: UserPreferences()
     val pendingChallenge by repository.pendingChallenge.collectAsStateWithLifecycle()
     var splashVisible by remember { mutableStateOf(showInitialSplash) }
 
@@ -123,11 +130,13 @@ fun QingYueApp(
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
         val latestHistory by repository.observeLatestHistory().collectAsStateWithLifecycle(initialValue = null)
-        var browseInitialCategory by remember { mutableStateOf("") }
-        var browseInitialOrder by remember { mutableStateOf("0") }
-        var browseNavVersion by remember { mutableIntStateOf(0) }
-        var discoverScrollTopSignal by remember { mutableIntStateOf(0) }
-        var browseScrollTopSignal by remember { mutableIntStateOf(0) }
+        var browseInitialCategory by rememberSaveable { mutableStateOf("") }
+        var browseInitialOrder by rememberSaveable { mutableStateOf("0") }
+        var browseNavVersion by rememberSaveable { mutableIntStateOf(0) }
+        var discoverScrollTopSignal by rememberSaveable { mutableIntStateOf(0) }
+        var browseScrollTopSignal by rememberSaveable { mutableIntStateOf(0) }
+        var historyScrollTopSignal by rememberSaveable { mutableIntStateOf(0) }
+        var settingsScrollTopSignal by rememberSaveable { mutableIntStateOf(0) }
         var continueBarDismissed by remember { mutableStateOf(false) }
 
         val isTopLevelTab = currentRoute in setOf(
@@ -140,8 +149,8 @@ fun QingYueApp(
         val context = LocalContext.current
         val view = LocalView.current
 
-        LaunchedEffect(splashVisible) {
-            if (!splashVisible && !continueBarDismissed) {
+        LaunchedEffect(splashVisible, pendingChallenge != null) {
+            if (!splashVisible && pendingChallenge == null && !continueBarDismissed) {
                 val app = context.applicationContext as? QingYueApplication
                 val remaining = app?.getOrStartContinueBarRemainingMs(10_000L) ?: 10_000L
                 if (remaining <= 0L) {
@@ -153,28 +162,46 @@ fun QingYueApp(
             }
         }
 
-        SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
+        // 避免首帧默认值误清 FLAG_SECURE 与动画期间每帧重复写 Window/Insets
+        LaunchedEffect(prefsOrNull != null, prefs.privacyBlurEnabled) {
+            if (prefsOrNull == null) return@LaunchedEffect
+            val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
             if (prefs.privacyBlurEnabled) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             } else {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
+        }
+
+        LaunchedEffect(splashVisible, isReaderRoute, pendingChallenge != null, colors.isDark) {
+            val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
             val controller = WindowCompat.getInsetsController(window, view)
-            if (splashVisible) {
-                controller.isAppearanceLightStatusBars = false
-                controller.isAppearanceLightNavigationBars = false
-            } else if (!isReaderRoute) {
-                controller.isAppearanceLightStatusBars = !colors.isDark
-                controller.isAppearanceLightNavigationBars = !colors.isDark
+            when {
+                splashVisible -> {
+                    controller.isAppearanceLightStatusBars = false
+                    controller.isAppearanceLightNavigationBars = false
+                }
+                pendingChallenge != null -> {
+                    controller.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                    controller.isAppearanceLightStatusBars = !colors.isDark
+                    controller.isAppearanceLightNavigationBars = !colors.isDark
+                }
+                !isReaderRoute -> {
+                    controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                    controller.isAppearanceLightStatusBars = !colors.isDark
+                    controller.isAppearanceLightNavigationBars = !colors.isDark
+                }
             }
         }
 
+        val navBarBottomInset = androidx.compose.foundation.layout.WindowInsets.navigationBars
+            .asPaddingValues()
+            .calculateBottomPadding()
         val showContinueBar = isTopLevelTab && latestHistory != null && !continueBarDismissed
         val bottomInsetPadding by animateDpAsState(
             targetValue = when {
-                isTopLevelTab && showContinueBar -> 142.dp
-                isTopLevelTab -> 76.dp
+                isTopLevelTab && showContinueBar -> 142.dp + navBarBottomInset
+                isTopLevelTab -> 64.dp + navBarBottomInset
                 else -> 0.dp
             },
             animationSpec = tween(260),
@@ -190,6 +217,14 @@ fun QingYueApp(
                 browseScrollTopSignal++
                 return
             }
+            if (route == Routes.HISTORY && currentRoute == Routes.HISTORY) {
+                historyScrollTopSignal++
+                return
+            }
+            if (route == Routes.SETTINGS && currentRoute == Routes.SETTINGS) {
+                settingsScrollTopSignal++
+                return
+            }
             navController.navigate(route) {
                 popUpTo(navController.graph.findStartDestination().id) {
                     saveState = true
@@ -199,9 +234,9 @@ fun QingYueApp(
             }
         }
 
-        fun openAuthorPage(authorId: String?, authorName: String) {
+        fun openAuthorPage(authorId: String?, authorName: String, sourceKind: SiteSourceKind? = null) {
             if (authorId.isNullOrBlank() && authorName.isBlank()) return
-            navController.navigate(Routes.author(authorId, authorName))
+            navController.navigate(Routes.author(authorId, authorName, sourceKind))
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -227,7 +262,13 @@ fun QingYueApp(
                         scrollToTopSignal = discoverScrollTopSignal,
                         onOpenSearch = { navController.navigate(Routes.SEARCH) },
                         onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
-                        onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) },
+                        onOpenAuthor = { aId, aName ->
+                            openAuthorPage(
+                                aId,
+                                aName,
+                                if (!aId.isNullOrBlank()) SiteSourceKind.BACKUP_LEGACY else prefs.activeSourceKind
+                            )
+                        },
                         onOpenBrowseCategory = { catId, order ->
                             browseInitialCategory = catId
                             browseInitialOrder = order
@@ -247,7 +288,13 @@ fun QingYueApp(
                         bottomInsetPadding = bottomInsetPadding,
                         scrollToTopSignal = browseScrollTopSignal,
                         onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
-                        onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) },
+                        onOpenAuthor = { aId, aName ->
+                            openAuthorPage(
+                                aId,
+                                aName,
+                                if (!aId.isNullOrBlank()) SiteSourceKind.BACKUP_LEGACY else prefs.activeSourceKind
+                            )
+                        },
                         onOpenSettings = { switchTab(Routes.SETTINGS) }
                     )
                 }
@@ -256,20 +303,22 @@ fun QingYueApp(
                     HistoryScreen(
                         repository = repository,
                         bottomInsetPadding = bottomInsetPadding,
+                        scrollToTopSignal = historyScrollTopSignal,
                         onContinueReading = { item ->
                             navController.navigate(
                                 Routes.reader(item.bookId, item.lastChapterId, restore = true)
                             )
                         },
                         onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
-                        onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) }
+                        onOpenAuthor = { aId, aName, sourceKind -> openAuthorPage(aId, aName, sourceKind) }
                     )
                 }
 
                 composable(Routes.SETTINGS) {
                     SettingsScreen(
                         repository = repository,
-                        bottomInsetPadding = bottomInsetPadding
+                        bottomInsetPadding = bottomInsetPadding,
+                        scrollToTopSignal = settingsScrollTopSignal
                     )
                 }
 
@@ -288,7 +337,13 @@ fun QingYueApp(
                         repository = repository,
                         onBack = { navController.popBackStack() },
                         onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
-                        onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) }
+                        onOpenAuthor = { aId, aName ->
+                            openAuthorPage(
+                                aId,
+                                aName,
+                                if (!aId.isNullOrBlank()) SiteSourceKind.BACKUP_LEGACY else prefs.activeSourceKind
+                            )
+                        }
                     )
                 }
 
@@ -300,6 +355,10 @@ fun QingYueApp(
                             defaultValue = ""
                         },
                         navArgument("name") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("source") {
                             type = NavType.StringType
                             defaultValue = ""
                         }
@@ -315,12 +374,16 @@ fun QingYueApp(
                 ) { entry ->
                     val authorId = entry.arguments?.getString("id")?.takeIf { it.isNotBlank() }
                     val authorName = entry.arguments?.getString("name").orEmpty()
+                    val sourceRaw = entry.arguments?.getString("source")?.takeIf { it.isNotBlank() }
+                    val resolvedSource = sourceRaw?.let { SiteSourceKind.fromId(it) }
                     AuthorBooksScreen(
                         authorId = authorId,
                         authorName = authorName,
+                        sourceKind = resolvedSource,
                         repository = repository,
                         onBack = { navController.popBackStack() },
-                        onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) }
+                        onOpenBook = { bookId -> navController.navigate(Routes.bookDetail(bookId)) },
+                        onOpenSettings = { switchTab(Routes.SETTINGS) }
                     )
                 }
 
@@ -344,7 +407,9 @@ fun QingYueApp(
                         onStartReading = { bId, cId, restore ->
                             navController.navigate(Routes.reader(bId, cId, restore))
                         },
-                        onOpenAuthor = { aId, aName -> openAuthorPage(aId, aName) },
+                        onOpenAuthor = { aId, aName ->
+                            openAuthorPage(aId, aName, SourceIds.kindOf(bookId))
+                        },
                         onOpenBook = { nextBookId -> navController.navigate(Routes.bookDetail(nextBookId)) },
                         onOpenSettings = { switchTab(Routes.SETTINGS) }
                     )

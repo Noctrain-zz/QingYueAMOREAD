@@ -1,16 +1,21 @@
 package com.qingyue.reader.ui.components
 
 import android.annotation.SuppressLint
+import android.net.http.SslError
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -77,6 +82,13 @@ fun CloudflareVerifyOverlay(
     var pageFinishTick by remember { mutableIntStateOf(0) }
     var statusText by remember { mutableStateOf("等待验证...") }
     var verifiedTriggered by remember { mutableStateOf(false) }
+    var isOverlayDisposed by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isOverlayDisposed = true
+        }
+    }
 
     BackHandler {
         onDismiss()
@@ -93,7 +105,7 @@ fun CloudflareVerifyOverlay(
         }
         val currentUrl = wv.url ?: targetUrl
         wv.evaluateJavascript("(function(){try{return document.documentElement?document.documentElement.outerHTML:'';}catch(e){return '';}})();") { raw ->
-            if (verifiedTriggered) return@evaluateJavascript
+            if (isOverlayDisposed || verifiedTriggered) return@evaluateJavascript
             verifiedTriggered = true
             statusText = "验证已通过，正在返回..."
             runCatching { CookieManager.getInstance().flush() }
@@ -120,7 +132,7 @@ fun CloudflareVerifyOverlay(
         wv.evaluateJavascript(
             "(function(){try{var b=document.body?document.body.innerText:'';return JSON.stringify({t:document.title||'',c:b.length,links:document.links?document.links.length:0,body:b.slice(0,600),cf:!!(document.querySelector('#challenge-running,#challenge-form,.cf-turnstile,iframe[src*=\"challenges.cloudflare.com\"]')||window._cf_chl_opt)});}catch(e){return '';}})();"
         ) { raw ->
-            if (verifiedTriggered) return@evaluateJavascript
+            if (isOverlayDisposed || verifiedTriggered) return@evaluateJavascript
             val jsonText = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: return@evaluateJavascript
             val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: return@evaluateJavascript
             val title = obj.optString("t")
@@ -157,13 +169,6 @@ fun CloudflareVerifyOverlay(
         if (pageFinishTick > 0 && !verifiedTriggered) {
             delay(350L)
             webViewRef?.let { inspectCurrentVerificationState(it) }
-        }
-    }
-
-    DisposableEffect(webViewVersion) {
-        onDispose {
-            disposeVerifyWebView(webViewRef)
-            webViewRef = null
         }
     }
 
@@ -252,7 +257,7 @@ fun CloudflareVerifyOverlay(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                key(webViewVersion) {
+                key(webViewVersion, targetUrl) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
@@ -267,7 +272,7 @@ fun CloudflareVerifyOverlay(
                                     allowFileAccess = false
                                     allowContentAccess = false
                                     loadsImagesAutomatically = true
-                                    javaScriptCanOpenWindowsAutomatically = true
+                                    javaScriptCanOpenWindowsAutomatically = false
                                     setSupportMultipleWindows(false)
                                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                     useWideViewPort = true
@@ -307,6 +312,12 @@ fun CloudflareVerifyOverlay(
                                         request: WebResourceRequest?
                                     ): Boolean {
                                         val nextUrl = request?.url?.toString()
+                                        if (request?.isForMainFrame == false) {
+                                            val scheme = request.url?.scheme?.lowercase().orEmpty()
+                                            if (scheme in setOf("about", "blob", "data")) {
+                                                return false
+                                            }
+                                        }
                                         val allowed = WebViewHtmlFetcher.isAllowedNavigationUrl(nextUrl, targetHost)
                                         if (!allowed && BuildConfig.DEBUG) {
                                             runCatching {
@@ -316,6 +327,34 @@ fun CloudflareVerifyOverlay(
                                         return !allowed
                                     }
 
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): WebResourceResponse? {
+                                        val reqUrl = request?.url ?: return super.shouldInterceptRequest(view, request)
+                                        val scheme = reqUrl.scheme?.lowercase().orEmpty()
+                                        if (scheme in setOf("data", "blob", "about")) {
+                                            return super.shouldInterceptRequest(view, request)
+                                        }
+                                        val reqHost = reqUrl.host.orEmpty()
+                                        val allowed = scheme in setOf("http", "https") &&
+                                            (
+                                                WebViewHtmlFetcher.isSameOrSubHost(reqHost, targetHost) ||
+                                                    WebViewHtmlFetcher.isCloudflareHost(reqHost)
+                                                )
+                                        if (!allowed) {
+                                            return WebResourceResponse(
+                                                "text/plain",
+                                                "UTF-8",
+                                                403,
+                                                "Blocked",
+                                                emptyMap(),
+                                                ByteArrayInputStream(ByteArray(0))
+                                            )
+                                        }
+                                        return super.shouldInterceptRequest(view, request)
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         if (!url.isNullOrBlank() && url != "about:blank") {
                                             if (BuildConfig.DEBUG) {
@@ -323,6 +362,25 @@ fun CloudflareVerifyOverlay(
                                             }
                                             pageFinishTick++
                                         }
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        if (request?.isForMainFrame == true) {
+                                            statusText = "验证页加载失败，请检查网络后点右上角刷新"
+                                        }
+                                    }
+
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: SslErrorHandler?,
+                                        error: SslError?
+                                    ) {
+                                        handler?.cancel()
+                                        statusText = "站点 HTTPS 证书异常，已中止加载"
                                     }
 
                                     override fun onRenderProcessGone(
@@ -349,9 +407,10 @@ fun CloudflareVerifyOverlay(
                                 webViewRef = this
                             }
                         },
-                        update = { view ->
-                            if (webViewRef == null) {
-                                webViewRef = view
+                        onRelease = { released ->
+                            disposeVerifyWebView(released)
+                            if (webViewRef === released) {
+                                webViewRef = null
                             }
                         }
                     )

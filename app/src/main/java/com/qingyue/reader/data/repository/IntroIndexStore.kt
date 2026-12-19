@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 interface IntroIndexCodec {
     fun encode(books: Collection<BookSummary>): String
@@ -81,12 +81,15 @@ class IntroIndexStore(
     private val codec: IntroIndexCodec = OrgJsonIntroIndexCodec
 ) {
     private val lock = Any()
-    private val entries = ConcurrentHashMap<String, BookSummary>()
+    private val ioLock = Any()
+    private val entries = LinkedHashMap<String, BookSummary>(maxEntries.coerceAtLeast(16), 0.75f, true)
+    private val generation = AtomicLong(0L)
+    private val clearGeneration = AtomicLong(0L)
 
     @Volatile
     private var persistJob: Job? = null
 
-    fun size(): Int = entries.size
+    fun size(): Int = synchronized(lock) { entries.size }
 
     fun indexHome(home: HomeData) {
         val candidates = buildList {
@@ -100,15 +103,20 @@ class IntroIndexStore(
         if (candidates.isEmpty()) return
 
         var changed = false
-        candidates.forEach { summaryBook ->
-            val prev = entries[summaryBook.bookId]
-            if (prev == null || prev.summary != summaryBook.summary || prev.title != summaryBook.title) {
-                entries[summaryBook.bookId] = summaryBook
-                changed = true
+        synchronized(lock) {
+            candidates.forEach { summaryBook ->
+                val prev = entries[summaryBook.bookId]
+                if (prev == null || prev.summary != summaryBook.summary || prev.title != summaryBook.title) {
+                    entries[summaryBook.bookId] = summaryBook
+                    changed = true
+                }
+            }
+            if (changed) {
+                generation.incrementAndGet()
+                trimToLimitLocked()
             }
         }
         if (changed) {
-            trimToLimit()
             schedulePersist()
         }
     }
@@ -128,18 +136,29 @@ class IntroIndexStore(
             updatedAt = detail.updatedAt,
             status = detail.status
         )
-        val prev = entries[detail.bookId]
-        if (prev == null || prev.summary != cleanIntro || prev.title != detail.title) {
-            entries[detail.bookId] = entry
-            trimToLimit()
+        var changed = false
+        synchronized(lock) {
+            val prev = entries[detail.bookId]
+            if (prev == null || prev.summary != cleanIntro || prev.title != detail.title) {
+                entries[detail.bookId] = entry
+                generation.incrementAndGet()
+                trimToLimitLocked()
+                changed = true
+            }
+        }
+        if (changed) {
             schedulePersist()
         }
     }
 
     fun query(keyword: String, kind: SiteSourceKind): List<BookSummary> {
         val needle = keyword.trim()
-        if (needle.isEmpty() || entries.isEmpty()) return emptyList()
-        return entries.values.filter { book ->
+        if (needle.isEmpty()) return emptyList()
+        val snapshot = synchronized(lock) {
+            if (entries.isEmpty()) return emptyList()
+            entries.values.toList()
+        }
+        return snapshot.filter { book ->
             SourceIds.kindOf(book.bookId) == kind && (
                 book.summary.contains(needle, ignoreCase = true) ||
                     book.title.contains(needle, ignoreCase = true) ||
@@ -153,48 +172,91 @@ class IntroIndexStore(
 
     fun loadFromDisk() {
         val file = indexFile ?: return
-        if (!file.isFile) return
-        val raw = file.readText(Charsets.UTF_8)
+        val startClearGen = clearGeneration.get()
+        val raw = synchronized(ioLock) {
+            if (clearGeneration.get() != startClearGen) return
+            if (!file.isFile) return
+            runCatching { file.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        }
         if (raw.isBlank()) return
-        val decoded = codec.decode(raw)
+        val decoded = runCatching { codec.decode(raw) }.getOrElse { emptyList() }
         synchronized(lock) {
+            // 若读盘期间触发过 clear()，丢弃过期快照避免已清空索引复活
+            if (clearGeneration.get() != startClearGen) return
+            // 先放磁盘旧书、再覆盖写回并发写入的新书，确保新书排在 LRU 末尾不被误淘汰
+            val newerInMemory = entries.toMap()
+            entries.clear()
             decoded.forEach { book ->
                 entries[book.bookId] = book
             }
+            newerInMemory.forEach { (id, book) ->
+                entries[id] = book
+            }
+            trimToLimitLocked()
         }
-        trimToLimit()
     }
 
     fun persistNow() {
         val file = indexFile ?: return
-        synchronized(lock) {
-            trimToLimitLocked()
+        synchronized(ioLock) {
+            val capturedGen = generation.get()
+            val (payload, isEmpty) = synchronized(lock) {
+                trimToLimitLocked()
+                codec.encode(entries.values.toList()) to entries.isEmpty()
+            }
+            if (capturedGen != generation.get()) return
+            if (isEmpty && !file.exists()) return
             file.parentFile?.mkdirs()
-            file.writeText(codec.encode(entries.values), Charsets.UTF_8)
+            val tmpFile = File(file.parentFile, "${file.name}.tmp")
+            tmpFile.writeText(payload, Charsets.UTF_8)
+            if (capturedGen != generation.get()) {
+                runCatching { tmpFile.delete() }
+                return
+            }
+            if (!tmpFile.renameTo(file)) {
+                file.writeText(payload, Charsets.UTF_8)
+                tmpFile.delete()
+            }
         }
     }
 
-    private fun trimToLimit() {
+    fun clear() {
         synchronized(lock) {
-            trimToLimitLocked()
+            persistJob?.cancel()
+            persistJob = null
+            entries.clear()
+            generation.incrementAndGet()
+            clearGeneration.incrementAndGet()
+        }
+        val file = indexFile ?: return
+        synchronized(ioLock) {
+            runCatching { file.delete() }
+            runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
         }
     }
 
     private fun trimToLimitLocked() {
         if (entries.size > maxEntries) {
-            val overflow = entries.size - maxEntries
-            entries.keys.take(overflow).forEach { entries.remove(it) }
+            val iterator = entries.entries.iterator()
+            var overflow = entries.size - maxEntries
+            while (overflow > 0 && iterator.hasNext()) {
+                iterator.next()
+                iterator.remove()
+                overflow--
+            }
         }
     }
 
     private fun schedulePersist() {
         if (indexFile == null) return
-        persistJob?.cancel()
-        persistJob = scope.launch {
-            if (debounceMs > 0L) {
-                delay(debounceMs)
+        synchronized(lock) {
+            persistJob?.cancel()
+            persistJob = scope.launch {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                runCatching { persistNow() }
             }
-            runCatching { persistNow() }
         }
     }
 

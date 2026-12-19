@@ -9,11 +9,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -21,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +34,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,6 +60,7 @@ import com.qingyue.reader.ui.components.AppleErrorView
 import com.qingyue.reader.ui.components.AppleInsetGroupedCard
 import com.qingyue.reader.ui.components.AppleLoadingView
 import com.qingyue.reader.ui.components.ApplePaginationBar
+import com.qingyue.reader.ui.components.AppleScrollToTopButton
 import com.qingyue.reader.ui.components.ChapterSwipeDirection
 import com.qingyue.reader.ui.components.ChapterSwipeOutcome
 import com.qingyue.reader.ui.components.evaluateChapterSwipe
@@ -71,6 +77,7 @@ import com.qingyue.reader.ui.screens.browse.RankBookRow
 import com.qingyue.reader.ui.screens.browse.rankKindOptionsFor
 import com.qingyue.reader.ui.theme.LocalAppleColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,6 +104,21 @@ fun BrowseScreen(
     val libraryListState = rememberLazyListState()
     val rankListState = rememberLazyListState()
     val categoryRowState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val activeBrowseListState = if (uiState.selectedSegment == 0) libraryListState else rankListState
+    val hasBrowseListItems = if (uiState.selectedSegment == 0) {
+        uiState.books.isNotEmpty()
+    } else {
+        uiState.rankBooks.isNotEmpty()
+    }
+    val showScrollToTop by remember(activeBrowseListState, hasBrowseListItems) {
+        derivedStateOf {
+            hasBrowseListItems && (
+                activeBrowseListState.firstVisibleItemIndex >= 4 ||
+                    (activeBrowseListState.firstVisibleItemIndex >= 3 && activeBrowseListState.firstVisibleItemScrollOffset > 160)
+                )
+        }
+    }
 
     var lastHandledLibraryReset by rememberSaveable { mutableIntStateOf(uiState.libraryScrollResetVersion) }
     var lastHandledRankReset by rememberSaveable { mutableIntStateOf(uiState.rankScrollResetVersion) }
@@ -239,71 +261,73 @@ fun BrowseScreen(
                     var reachedThresholdHaptic = false
                     val touchSlop = viewConfiguration.touchSlop
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                        if (change.changedToUpIgnoreConsumed()) {
-                            break
-                        }
-
-                        val delta = change.positionChange()
-                        totalDx += delta.x
-                        totalDy += delta.y
-
-                        if (!lockedHorizontal) {
-                            if (change.isConsumed || isVerticalScrollGesture(totalDx, totalDy, touchSlop)) {
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (change.changedToUpIgnoreConsumed()) {
                                 break
                             }
-                            if (isHorizontalChapterGesture(totalDx, totalDy, touchSlop)) {
-                                lockedHorizontal = true
-                                isHorizontalSwiping = true
+
+                            val delta = change.positionChange()
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (!lockedHorizontal) {
+                                if (change.isConsumed || isVerticalScrollGesture(totalDx, totalDy, touchSlop)) {
+                                    break
+                                }
+                                if (isHorizontalChapterGesture(totalDx, totalDy, touchSlop)) {
+                                    lockedHorizontal = true
+                                    isHorizontalSwiping = true
+                                    change.consume()
+                                }
+                            } else {
                                 change.consume()
-                            }
-                        } else {
-                            change.consume()
-                            swipeDragPx = totalDx
-                            val crossed = abs(totalDx) >= swipeThresholdPx
-                            if (crossed && !reachedThresholdHaptic) {
-                                reachedThresholdHaptic = true
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            } else if (!crossed) {
-                                reachedThresholdHaptic = false
+                                swipeDragPx = totalDx
+                                val crossed = abs(totalDx) >= swipeThresholdPx
+                                if (crossed && !reachedThresholdHaptic) {
+                                    reachedThresholdHaptic = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                } else if (!crossed) {
+                                    reachedThresholdHaptic = false
+                                }
                             }
                         }
-                    }
 
-                    if (lockedHorizontal) {
-                        when (
-                            val outcome = evaluateChapterSwipe(
-                                dragOffsetPx = totalDx,
-                                thresholdPx = swipeThresholdPx,
-                                hasPrev = currentHasPrevState.value,
-                                hasNext = currentHasNextState.value
-                            )
-                        ) {
-                            is ChapterSwipeOutcome.Switch -> {
-                                val target = when (outcome.direction) {
-                                    ChapterSwipeDirection.PREV -> (currentPageState.value - 1).coerceAtLeast(1)
-                                    ChapterSwipeDirection.NEXT -> currentPageState.value + 1
+                        if (lockedHorizontal) {
+                            when (
+                                val outcome = evaluateChapterSwipe(
+                                    dragOffsetPx = totalDx,
+                                    thresholdPx = swipeThresholdPx,
+                                    hasPrev = currentHasPrevState.value,
+                                    hasNext = currentHasNextState.value
+                                )
+                            ) {
+                                is ChapterSwipeOutcome.Switch -> {
+                                    val target = when (outcome.direction) {
+                                        ChapterSwipeDirection.PREV -> (currentPageState.value - 1).coerceAtLeast(1)
+                                        ChapterSwipeDirection.NEXT -> currentPageState.value + 1
+                                    }
+                                    if (currentSegmentState.value == 0) {
+                                        browseViewModel.loadLibraryPage(target)
+                                    } else {
+                                        browseViewModel.loadRankTargetPage(target)
+                                    }
                                 }
-                                if (currentSegmentState.value == 0) {
-                                    browseViewModel.loadLibraryPage(target)
-                                } else {
-                                    browseViewModel.loadRankTargetPage(target)
+                                is ChapterSwipeOutcome.Boundary -> {
+                                    boundaryTip = when (outcome.direction) {
+                                        ChapterSwipeDirection.PREV -> "已是第一页"
+                                        ChapterSwipeDirection.NEXT -> "已是最后一页"
+                                    }
                                 }
+                                ChapterSwipeOutcome.None -> Unit
                             }
-                            is ChapterSwipeOutcome.Boundary -> {
-                                boundaryTip = when (outcome.direction) {
-                                    ChapterSwipeDirection.PREV -> "已是第一页"
-                                    ChapterSwipeDirection.NEXT -> "已是最后一页"
-                                }
-                            }
-                            ChapterSwipeOutcome.None -> Unit
                         }
+                    } finally {
+                        swipeDragPx = 0f
+                        isHorizontalSwiping = false
                     }
-
-                    swipeDragPx = 0f
-                    isHorizontalSwiping = false
                 }
             }
     ) {
@@ -319,7 +343,7 @@ fun BrowseScreen(
                     .graphicsLayer {
                         translationX = animatedTranslationX
                     },
-                contentPadding = PaddingValues(bottom = bottomInsetPadding + 16.dp)
+                contentPadding = PaddingValues(bottom = bottomInsetPadding + 74.dp)
             ) {
                 item(key = "browse_header") {
                     BrowseHeaderSection(
@@ -397,6 +421,17 @@ fun BrowseScreen(
                             }
                         }
                         else -> {
+                            if (uiState.libraryError != null) {
+                                item(key = "library_inline_error") {
+                                    BrowseInlineErrorBanner(
+                                        message = uiState.libraryError!!,
+                                        showVerify = uiState.libraryIsChallengeError ||
+                                            uiState.libraryError?.contains("人机验证") == true,
+                                        onVerify = { repository.requestManualVerification(activeBaseUrl.orEmpty()) },
+                                        onRetry = { browseViewModel.refreshCurrent() }
+                                    )
+                                }
+                            }
                             itemsIndexed(
                                 uiState.books,
                                 key = { idx, b -> "${uiState.currentPage}_${b.bookId}_$idx" }
@@ -499,6 +534,17 @@ fun BrowseScreen(
                             }
                         }
                         isPagedRank -> {
+                            if (uiState.rankError != null) {
+                                item(key = "rank_inline_error") {
+                                    BrowseInlineErrorBanner(
+                                        message = uiState.rankError!!,
+                                        showVerify = uiState.rankIsChallengeError ||
+                                            uiState.rankError?.contains("人机验证") == true,
+                                        onVerify = { repository.requestManualVerification(activeBaseUrl.orEmpty()) },
+                                        onRetry = { browseViewModel.refreshCurrent() }
+                                    )
+                                }
+                            }
                             val rankOffset = (uiState.rankCurrentPage - 1) * uiState.rankPageSize.coerceAtLeast(1)
                             itemsIndexed(
                                 uiState.rankBooks,
@@ -539,6 +585,17 @@ fun BrowseScreen(
                             }
                         }
                         else -> {
+                            if (uiState.rankError != null) {
+                                item(key = "rank_recommend_inline_error") {
+                                    BrowseInlineErrorBanner(
+                                        message = uiState.rankError!!,
+                                        showVerify = uiState.rankIsChallengeError ||
+                                            uiState.rankError?.contains("人机验证") == true,
+                                        onVerify = { repository.requestManualVerification(activeBaseUrl.orEmpty()) },
+                                        onRetry = { browseViewModel.refreshCurrent() }
+                                    )
+                                }
+                            }
                             item(key = "rank_recommend_list") {
                                 Box(modifier = Modifier.padding(horizontal = 20.dp)) {
                                     AppleInsetGroupedCard {
@@ -620,6 +677,54 @@ fun BrowseScreen(
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
+            }
+        }
+
+        AppleScrollToTopButton(
+            visible = showScrollToTop && !isHorizontalSwiping,
+            onClick = { scope.launch { activeBrowseListState.animateScrollToItem(0) } },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = bottomInsetPadding + 14.dp)
+        )
+    }
+}
+
+@Composable
+private fun BrowseInlineErrorBanner(
+    message: String,
+    showVerify: Boolean,
+    onVerify: () -> Unit,
+    onRetry: () -> Unit
+) {
+    val colors = LocalAppleColors.current
+    Surface(
+        color = colors.card,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = message,
+                color = colors.secondaryText,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f)
+            )
+            if (showVerify) {
+                TextButton(onClick = onVerify) {
+                    Text("去验证", color = colors.accent, fontSize = 12.sp)
+                }
+            }
+            TextButton(onClick = onRetry) {
+                Text("重试", color = colors.accentBlue, fontSize = 12.sp)
             }
         }
     }

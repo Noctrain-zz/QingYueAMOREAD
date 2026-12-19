@@ -85,17 +85,30 @@ fun FavoritePickerBottomSheet(
     val folders by repository.observeFavoriteFolders().collectAsStateWithLifecycle(initialValue = emptyList())
     val authors by repository.observeFavoriteAuthors().collectAsStateWithLifecycle(initialValue = emptyList())
     val books by repository.observeBookmarks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val prefsOrNull by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
 
     val snapshot = remember(folders, authors, books) {
         FavoriteCollectionOrganizer.organize(folders, authors, books)
     }
 
     var selectedFolderId by remember { mutableStateOf<Long?>(null) }
+    var selectionInitialized by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(visible, isAlreadyFavorited, currentFolderId) {
-        if (visible) {
-            selectedFolderId = if (isAlreadyFavorited) currentFolderId else null
+    LaunchedEffect(visible, isAlreadyFavorited, currentFolderId, prefsOrNull != null) {
+        if (!visible) {
+            selectionInitialized = false
+            return@LaunchedEffect
+        }
+        if (!selectionInitialized) {
+            if (isAlreadyFavorited) {
+                selectedFolderId = currentFolderId
+                selectionInitialized = true
+            } else {
+                val prefs = prefsOrNull ?: return@LaunchedEffect
+                selectedFolderId = prefs.lastFavoriteFolderId
+                selectionInitialized = true
+            }
         }
     }
 

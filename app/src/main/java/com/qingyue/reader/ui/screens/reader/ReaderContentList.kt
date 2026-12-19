@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -118,27 +119,33 @@ internal fun ReaderErrorPlaceholder(
 internal fun ReaderContentList(
     rows: List<ReaderRow>,
     listState: LazyListState,
-    translationX: Float,
+    translationXProvider: () -> Float,
     bookDisplayTitle: String,
     fontSizeSp: Float,
     lineHeightMultiplier: Float,
     imageAspectRatios: SnapshotStateMap<String, Float>,
     palette: ReaderPalette,
     isAppendingNext: Boolean,
+    isCheckingUpdates: Boolean,
+    hasTailNextChapter: Boolean,
     appendNextError: String?,
+    appendNextIsChallengeError: Boolean,
     showFooter: Boolean,
     cleanFooterTitle: String,
     isLoadingSubPages: Boolean,
     progressLabel: String,
     onBack: () -> Unit,
     onCheckForUpdates: () -> Unit,
-    onRetryAppendNext: () -> Unit
+    onVerifyAppendNext: () -> Unit,
+    onRetryAppendNext: () -> Unit,
+    onManualAppendNext: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .displayCutoutPadding()
             .graphicsLayer {
-                this.translationX = translationX
+                this.translationX = translationXProvider()
             }
     ) {
         LazyColumn(
@@ -149,19 +156,13 @@ internal fun ReaderContentList(
             contentPadding = PaddingValues(
                 start = 22.dp,
                 end = 22.dp,
-                top = 48.dp,
+                top = 34.dp,
                 bottom = 36.dp
             )
         ) {
             items(
                 items = rows,
-                key = { row ->
-                    when (row) {
-                        is ReaderRow.ChapterHeader -> "h_${row.chapterId}"
-                        is ReaderRow.ParagraphRow -> "p_${row.chapterId}_${row.paragraphIndex}"
-                        is ReaderRow.ChapterEndDivider -> "d_${row.chapterId}"
-                    }
-                }
+                key = { row -> row.stableKey }
             ) { row ->
                 when (row) {
                     is ReaderRow.ChapterHeader -> {
@@ -213,8 +214,15 @@ internal fun ReaderContentList(
                                     TextButton(onClick = onBack) {
                                         Text("返回书籍详情", color = palette.secondaryText, fontSize = 13.sp)
                                     }
-                                    TextButton(onClick = onCheckForUpdates) {
-                                        Text("检查更新", color = palette.text, fontSize = 13.sp)
+                                    TextButton(
+                                        onClick = onCheckForUpdates,
+                                        enabled = !isCheckingUpdates
+                                    ) {
+                                        Text(
+                                            text = if (isCheckingUpdates) "正在检查..." else "检查更新",
+                                            color = if (isCheckingUpdates) palette.secondaryText else palette.text,
+                                            fontSize = 13.sp
+                                        )
                                     }
                                 }
                             }
@@ -223,18 +231,49 @@ internal fun ReaderContentList(
                 }
             }
 
-            if (isAppendingNext) {
-                item(key = "append_loading") {
-                    Box(
+            if (isLoadingSubPages) {
+                item(key = "subpages_loading") {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 16.dp),
-                        contentAlignment = Alignment.Center
+                            .padding(vertical = 18.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         CircularProgressIndicator(
                             color = palette.secondaryText,
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "正在加载本章后续内容...",
+                            color = palette.secondaryText,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+
+            if (isAppendingNext) {
+                item(key = "append_loading") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 18.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            color = palette.secondaryText,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "正在加载下一章...",
+                            color = palette.secondaryText,
+                            fontSize = 13.sp
                         )
                     }
                 }
@@ -253,8 +292,28 @@ internal fun ReaderContentList(
                             color = palette.secondaryText,
                             fontSize = 13.sp
                         )
-                        TextButton(onClick = onRetryAppendNext) {
-                            Text("点击重试下一章", color = palette.text, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (appendNextIsChallengeError || appendNextError.contains("人机验证")) {
+                                TextButton(onClick = onVerifyAppendNext) {
+                                    Text("打开网页验证", color = palette.text, fontSize = 13.sp)
+                                }
+                            }
+                            TextButton(onClick = onRetryAppendNext) {
+                                Text("点击重试下一章", color = palette.text, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            } else if (rows.isNotEmpty() && hasTailNextChapter && !isLoadingSubPages && !isAppendingNext) {
+                item(key = "append_manual_trigger") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        TextButton(onClick = onManualAppendNext) {
+                            Text("继续加载下一章", color = palette.secondaryText, fontSize = 13.sp)
                         }
                     }
                 }

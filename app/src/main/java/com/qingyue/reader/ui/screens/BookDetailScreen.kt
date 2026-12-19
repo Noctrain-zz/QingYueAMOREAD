@@ -1,11 +1,16 @@
 package com.qingyue.reader.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,8 +18,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,6 +64,7 @@ import com.qingyue.reader.ui.screens.history.FavoritePickerBottomSheet
 import com.qingyue.reader.ui.theme.LocalAppleColors
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookDetailScreen(
     bookId: String,
@@ -80,6 +89,8 @@ fun BookDetailScreen(
     val isBookmarked = bookmarkEntity != null
     val history by repository.observeHistoryForBook(bookId).collectAsStateWithLifecycle(initialValue = null)
     val readChapterIds by repository.observeReadChapterIds(bookId).collectAsStateWithLifecycle(initialValue = emptySet())
+    val cachedChapterIds by repository.observeCachedChapterIds(bookId).collectAsStateWithLifecycle(initialValue = emptySet())
+    val offlineDownload by repository.offlineDownload.collectAsStateWithLifecycle()
     val chapterBookmarks by repository.observeChapterBookmarks(bookId).collectAsStateWithLifecycle(initialValue = emptyList())
     val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
     val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
@@ -131,7 +142,9 @@ fun BookDetailScreen(
             title = uiState.detail?.title,
             hasDetail = uiState.detail != null,
             isBookmarked = isBookmarked,
+            isRefreshing = uiState.isRefreshing,
             onBack = onBack,
+            onRefresh = { detailViewModel.refresh() },
             onToggleBookmark = { showFavoriteSheet = true }
         )
 
@@ -155,21 +168,32 @@ fun BookDetailScreen(
                 val isMultiPage = catalogTracker.totalPages > 1
                 val showLatestCard = isMultiPage && book.latestChapters.isNotEmpty()
                 val showSegmentTabs = isMultiPage || chapterBookmarks.isNotEmpty()
+                LaunchedEffect(showSegmentTabs, uiState.selectedCatalogTab) {
+                    if (!showSegmentTabs && uiState.selectedCatalogTab != 0) {
+                        detailViewModel.selectCatalogTab(0)
+                    }
+                }
+                val effectiveCatalogTab = if (showSegmentTabs) uiState.selectedCatalogTab else 0
                 val displayedChapters = catalogTracker.chaptersForPage(uiState.selectedCatalogPage, uiState.reverseOrder)
                 val primaryChapterId = history?.lastChapterId
                     ?: book.firstChapterId
                     ?: catalogTracker.chapters.firstOrNull()?.chapterId
 
+                val bookOffline = offlineDownload?.takeIf { it.bookId == book.bookId }
+                val isCachingThisBook = bookOffline?.isRunning == true
+                val hasStatusBanner = uiState.refreshErrorMessage != null || bookOffline?.statusMessage != null
+
                 val chapterStartItemIndex = 1 +
+                    (if (hasStatusBanner) 1 else 0) +
                     (if (book.intro.isNotBlank()) 1 else 0) +
                     (if (showLatestCard) 1 else 0) +
                     1 + // directory header
                     (if (showSegmentTabs) 1 else 0) +
-                    (if (uiState.selectedCatalogTab == 0 && isMultiPage) 1 else 0)
+                    (if (effectiveCatalogTab == 0 && isMultiPage) 1 else 0)
 
-                LaunchedEffect(uiState.pendingChapterScrollIndex, displayedChapters.size, uiState.selectedCatalogTab) {
+                LaunchedEffect(uiState.pendingChapterScrollIndex, displayedChapters.size, effectiveCatalogTab) {
                     val localIdx = uiState.pendingChapterScrollIndex ?: return@LaunchedEffect
-                    if (uiState.selectedCatalogTab == 0 && displayedChapters.isNotEmpty()) {
+                    if (effectiveCatalogTab == 0 && displayedChapters.isNotEmpty()) {
                         val safeLocal = localIdx.coerceIn(0, displayedChapters.lastIndex)
                         listState.animateScrollToItem(chapterStartItemIndex + safeLocal)
                         detailViewModel.consumePendingChapterScroll()
@@ -223,145 +247,173 @@ fun BookDetailScreen(
                     }
                 )
 
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 28.dp)
+                PullToRefreshBox(
+                    isRefreshing = uiState.isRefreshing,
+                    onRefresh = { detailViewModel.refresh() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
                 ) {
-                    item(key = "detail_header") {
-                        BookDetailHeaderCard(
-                            book = book,
-                            history = history,
-                            primaryChapterId = primaryChapterId,
-                            isBookmarked = isBookmarked,
-                            onOpenAuthor = onOpenAuthor,
-                            onStartReading = onStartReading,
-                            onToggleBookmark = { showFavoriteSheet = true }
-                        )
-                    }
-
-                    if (book.intro.isNotBlank()) {
-                        item(key = "detail_intro") {
-                            BookDetailIntroCard(
-                                intro = book.intro,
-                                expanded = uiState.introExpanded,
-                                onToggleExpand = { detailViewModel.toggleIntroExpanded() }
-                            )
-                        }
-                    }
-
-                    if (showLatestCard) {
-                        item(key = "detail_latest_chapters") {
-                            BookDetailLatestChaptersCard(
-                                bookTitle = book.title,
-                                updatedAt = book.updatedAt,
-                                latestChapters = book.latestChapters,
-                                onSelectChapter = { chId -> onStartReading(book.bookId, chId, false) }
-                            )
-                        }
-                    }
-
-                    item(key = "detail_catalog_header") {
-                        BookDetailCatalogHeaderRow(
-                            isMultiPage = isMultiPage,
-                            totalPages = catalogTracker.totalPages,
-                            displayedCount = displayedChapters.size,
-                            reverseOrder = uiState.reverseOrder,
-                            onShowJumpDialog = {
-                                jumpInput = ""
-                                showJumpDialog = true
-                            },
-                            onToggleReverse = { detailViewModel.toggleReverseOrder(history?.lastChapterId) }
-                        )
-                    }
-
-                    if (showSegmentTabs) {
-                        item(key = "detail_catalog_tabs") {
-                            AppleSegmentedControl(
-                                options = listOf("全部目录", "关键章 (${chapterBookmarks.size})"),
-                                selectedIndex = uiState.selectedCatalogTab,
-                                onSelected = { detailViewModel.selectCatalogTab(it) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-
-                    if (uiState.selectedCatalogTab == 0) {
-                        if (isMultiPage) {
-                            item(key = "detail_segment_pills") {
-                                BookDetailSegmentPillsRow(
-                                    segmentRowState = segmentRowState,
-                                    orderedPages = orderedPages,
-                                    selectedCatalogPage = uiState.selectedCatalogPage,
-                                    catalogTracker = catalogTracker,
-                                    onSelectPage = { page -> detailViewModel.selectCatalogPage(page) }
-                                )
-                            }
-                        }
-
-                        if (uiState.isLoadingCatalogPage && displayedChapters.isEmpty()) {
-                            item(key = "detail_catalog_loading") {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding(),
+                        contentPadding = PaddingValues(bottom = 28.dp)
+                    ) {
+                        if (uiState.refreshErrorMessage != null) {
+                            item(key = "detail_refresh_error_banner") {
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 20.dp),
+                                        .padding(horizontal = 20.dp, vertical = 6.dp),
                                     color = colors.card,
-                                    shape = RoundedCornerShape(14.dp)
+                                    shape = RoundedCornerShape(12.dp)
                                 ) {
-                                    Box(
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(vertical = 36.dp),
-                                        contentAlignment = Alignment.Center
+                                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        CircularProgressIndicator(
+                                        Text(
+                                            text = uiState.refreshErrorMessage.orEmpty(),
                                             color = colors.accent,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(24.dp)
+                                            fontSize = 12.5.sp,
+                                            modifier = Modifier.weight(1f)
                                         )
+                                        if (uiState.isChallengeError || uiState.refreshErrorMessage?.contains("人机验证") == true) {
+                                            TextButton(onClick = { repository.requestManualVerification(targetBaseUrl) }) {
+                                                Text("去验证", color = colors.accent, fontSize = 12.5.sp)
+                                            }
+                                        }
+                                        TextButton(onClick = { detailViewModel.refresh() }) {
+                                            Text("重试", color = colors.accentBlue, fontSize = 12.5.sp)
+                                        }
+                                        TextButton(onClick = { detailViewModel.clearRefreshError() }) {
+                                            Text("关闭", color = colors.secondaryText, fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }
-                        } else {
-                            itemsIndexed(displayedChapters, key = { _, ch -> ch.chapterId }) { idx, chapter ->
-                                val isLastRead = history?.lastChapterId == chapter.chapterId
-                                val isRead = !isLastRead && chapter.chapterId in readChapterIds
-                                val isStarred = chapter.chapterId in bookmarkedIdSet
-                                val cleanTitle = SiteParser.cleanChapterTitle(chapter.title, book.title)
-                                BookDetailChapterRow(
-                                    chapter = chapter,
-                                    cleanTitle = cleanTitle,
-                                    index = idx,
-                                    totalCount = displayedChapters.size,
-                                    hasBottomPager = isMultiPage,
-                                    isLastRead = isLastRead,
-                                    isRead = isRead,
-                                    isStarred = isStarred,
-                                    starColor = starColor,
-                                    onOpenChapter = { onStartReading(book.bookId, chapter.chapterId, false) },
-                                    onToggleStar = {
-                                        val perPage = maxOf(
-                                            catalogTracker.pageSizeEstimate,
-                                            displayedChapters.size,
-                                            1
+                        }
+
+                        if (bookOffline != null) {
+                            item(key = "detail_offline_banner") {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                                    color = colors.card,
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = bookOffline.statusMessage.orEmpty(),
+                                            color = colors.primaryText,
+                                            fontSize = 12.5.sp,
+                                            modifier = Modifier.weight(1f)
                                         )
-                                        val localPos = if (uiState.reverseOrder) displayedChapters.lastIndex - idx else idx
-                                        val approxIndex = catalogTracker.locateChapter(chapter.chapterId)?.globalIndex
-                                            ?: ((uiState.selectedCatalogPage - 1) * perPage + localPos)
-                                        detailViewModel.toggleChapterBookmark(
-                                            chapterId = chapter.chapterId,
-                                            cleanTitle = cleanTitle,
-                                            approxIndex = approxIndex
-                                        )
+                                        if (isCachingThisBook) {
+                                            TextButton(onClick = { repository.cancelOfflineCache() }) {
+                                                Text("取消", color = colors.accent, fontSize = 12.5.sp)
+                                            }
+                                        } else {
+                                            TextButton(onClick = { repository.clearOfflineDownloadStatus() }) {
+                                                Text("知道了", color = colors.secondaryText, fontSize = 12.sp)
+                                            }
+                                        }
                                     }
+                                }
+                            }
+                        }
+
+                        item(key = "detail_header") {
+                            BookDetailHeaderCard(
+                                book = book,
+                                history = history,
+                                primaryChapterId = primaryChapterId,
+                                isBookmarked = isBookmarked,
+                                onOpenAuthor = onOpenAuthor,
+                                onStartReading = onStartReading,
+                                onToggleBookmark = { showFavoriteSheet = true }
+                            )
+                        }
+
+                        if (book.intro.isNotBlank()) {
+                            item(key = "detail_intro") {
+                                BookDetailIntroCard(
+                                    intro = book.intro,
+                                    expanded = uiState.introExpanded,
+                                    onToggleExpand = { detailViewModel.toggleIntroExpanded() }
                                 )
                             }
+                        }
 
+                        if (showLatestCard) {
+                            item(key = "detail_latest_chapters") {
+                                BookDetailLatestChaptersCard(
+                                    bookTitle = book.title,
+                                    updatedAt = book.updatedAt,
+                                    latestChapters = book.latestChapters,
+                                    onSelectChapter = { chId -> onStartReading(book.bookId, chId, false) }
+                                )
+                            }
+                        }
+
+                        item(key = "detail_catalog_header") {
+                            BookDetailCatalogHeaderRow(
+                                isMultiPage = isMultiPage,
+                                totalPages = catalogTracker.totalPages,
+                                displayedCount = displayedChapters.size,
+                                reverseOrder = uiState.reverseOrder,
+                                isCachingOffline = isCachingThisBook,
+                                showCatalogActions = effectiveCatalogTab == 0,
+                                onCacheCurrentPage = {
+                                    if (isCachingThisBook) {
+                                        repository.cancelOfflineCache()
+                                    } else {
+                                        val targetIds = displayedChapters.map { it.chapterId }
+                                        repository.startOfflineCache(
+                                            bookId = book.bookId,
+                                            bookTitle = book.title,
+                                            chapterIds = targetIds
+                                        )
+                                    }
+                                },
+                                onShowJumpDialog = {
+                                    jumpInput = ""
+                                    showJumpDialog = true
+                                },
+                                onToggleReverse = { detailViewModel.toggleReverseOrder(history?.lastChapterId) }
+                            )
+                        }
+
+                        if (showSegmentTabs) {
+                            item(key = "detail_catalog_tabs") {
+                                AppleSegmentedControl(
+                                    options = listOf("全部目录", "关键章 (${chapterBookmarks.size})"),
+                                    selectedIndex = effectiveCatalogTab,
+                                    onSelected = { detailViewModel.selectCatalogTab(it) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        if (effectiveCatalogTab == 0) {
                             if (isMultiPage) {
-                                item(key = "detail_segment_pager") {
-                                    BookDetailSegmentPagerBar(
+                                item(key = "detail_segment_pills") {
+                                    BookDetailSegmentPillsRow(
+                                        segmentRowState = segmentRowState,
                                         orderedPages = orderedPages,
                                         selectedCatalogPage = uiState.selectedCatalogPage,
                                         catalogTracker = catalogTracker,
@@ -369,46 +421,164 @@ fun BookDetailScreen(
                                     )
                                 }
                             }
-                        }
-                    } else {
-                        if (chapterBookmarks.isEmpty()) {
-                            item(key = "detail_bookmarks_empty") {
-                                AppleInsetGroupedCard(modifier = Modifier.padding(horizontal = 20.dp)) {
-                                    Box(
+
+                            if (uiState.isLoadingCatalogPage && displayedChapters.isEmpty()) {
+                                item(key = "detail_catalog_loading") {
+                                    Surface(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 20.dp, vertical = 28.dp),
-                                        contentAlignment = Alignment.Center
+                                            .padding(horizontal = 20.dp),
+                                        color = colors.card,
+                                        shape = RoundedCornerShape(14.dp)
                                     ) {
-                                        Text(
-                                            text = "暂无关键章书签，可在目录右侧或阅读器顶部点星标收藏",
-                                            color = colors.secondaryText,
-                                            fontSize = 13.sp
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 36.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = colors.accent,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (uiState.catalogPageError != null && displayedChapters.isEmpty()) {
+                                item(key = "detail_catalog_error") {
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp),
+                                        color = colors.card,
+                                        shape = RoundedCornerShape(14.dp)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 20.dp, vertical = 24.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally
+                                        ) {
+                                            Text(
+                                                text = uiState.catalogPageError.orEmpty(),
+                                                color = colors.secondaryText,
+                                                fontSize = 13.sp
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                if (uiState.isCatalogPageChallengeError ||
+                                                    uiState.catalogPageError?.contains("人机验证") == true
+                                                ) {
+                                                    TextButton(onClick = { repository.requestManualVerification(targetBaseUrl) }) {
+                                                        Text("打开网页验证", color = colors.accent, fontSize = 13.sp)
+                                                    }
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        detailViewModel.selectCatalogPage(
+                                                            page = uiState.selectedCatalogPage,
+                                                            forceRetry = true
+                                                        )
+                                                    }
+                                                ) {
+                                                    Text("重试本页", color = colors.accentBlue, fontSize = 13.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                itemsIndexed(
+                                    displayedChapters,
+                                    key = { idx, ch -> "${uiState.selectedCatalogPage}_${idx}_${ch.chapterId}" }
+                                ) { idx, chapter ->
+                                    val isLastRead = history?.lastChapterId == chapter.chapterId
+                                    val isRead = !isLastRead && chapter.chapterId in readChapterIds
+                                    val isCached = chapter.chapterId in cachedChapterIds
+                                    val isStarred = chapter.chapterId in bookmarkedIdSet
+                                    val cleanTitle = SiteParser.cleanChapterTitle(chapter.title, book.title)
+                                    BookDetailChapterRow(
+                                        chapter = chapter,
+                                        cleanTitle = cleanTitle,
+                                        index = idx,
+                                        totalCount = displayedChapters.size,
+                                        hasBottomPager = isMultiPage,
+                                        isLastRead = isLastRead,
+                                        isRead = isRead,
+                                        isCached = isCached,
+                                        isStarred = isStarred,
+                                        starColor = starColor,
+                                        onOpenChapter = { onStartReading(book.bookId, chapter.chapterId, false) },
+                                        onToggleStar = {
+                                            val perPage = maxOf(
+                                                catalogTracker.pageSizeEstimate,
+                                                displayedChapters.size,
+                                                1
+                                            )
+                                            val localPos = if (uiState.reverseOrder) displayedChapters.lastIndex - idx else idx
+                                            val approxIndex = catalogTracker.locateChapter(chapter.chapterId)?.globalIndex
+                                                ?: ((uiState.selectedCatalogPage - 1) * perPage + localPos)
+                                            detailViewModel.toggleChapterBookmark(
+                                                chapterId = chapter.chapterId,
+                                                cleanTitle = cleanTitle,
+                                                approxIndex = approxIndex
+                                            )
+                                        }
+                                    )
+                                }
+
+                                if (isMultiPage) {
+                                    item(key = "detail_segment_pager") {
+                                        BookDetailSegmentPagerBar(
+                                            orderedPages = orderedPages,
+                                            selectedCatalogPage = uiState.selectedCatalogPage,
+                                            catalogTracker = catalogTracker,
+                                            onSelectPage = { page -> detailViewModel.selectCatalogPage(page) }
                                         )
                                     }
                                 }
                             }
                         } else {
-                            itemsIndexed(chapterBookmarks, key = { _, bm -> "bm_${bm.chapterId}" }) { idx, bm ->
-                                BookDetailChapterBookmarkRow(
-                                    bookmark = bm,
-                                    bookTitle = book.title,
-                                    index = idx,
-                                    totalCount = chapterBookmarks.size,
-                                    starColor = starColor,
-                                    onOpenChapter = { onStartReading(book.bookId, bm.chapterId, false) },
-                                    onRemove = { detailViewModel.removeChapterBookmark(bm.chapterId) }
-                                )
+                            if (chapterBookmarks.isEmpty()) {
+                                item(key = "detail_bookmarks_empty") {
+                                    AppleInsetGroupedCard(modifier = Modifier.padding(horizontal = 20.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 20.dp, vertical = 28.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "暂无关键章书签，可在目录右侧或阅读器顶部点星标收藏",
+                                                color = colors.secondaryText,
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                itemsIndexed(chapterBookmarks, key = { _, bm -> "bm_${bm.chapterId}" }) { idx, bm ->
+                                    BookDetailChapterBookmarkRow(
+                                        bookmark = bm,
+                                        bookTitle = book.title,
+                                        index = idx,
+                                        totalCount = chapterBookmarks.size,
+                                        starColor = starColor,
+                                        onOpenChapter = { onStartReading(book.bookId, bm.chapterId, false) },
+                                        onRemove = { detailViewModel.removeChapterBookmark(bm.chapterId) }
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    if (book.relatedBooks.isNotEmpty()) {
-                        item(key = "detail_related_books") {
-                            BookDetailRelatedBooksSection(
-                                relatedBooks = book.relatedBooks,
-                                onOpenBook = onOpenBook
-                            )
+                        if (book.relatedBooks.isNotEmpty()) {
+                            item(key = "detail_related_books") {
+                                BookDetailRelatedBooksSection(
+                                    relatedBooks = book.relatedBooks,
+                                    onOpenBook = onOpenBook
+                                )
+                            }
                         }
                     }
                 }

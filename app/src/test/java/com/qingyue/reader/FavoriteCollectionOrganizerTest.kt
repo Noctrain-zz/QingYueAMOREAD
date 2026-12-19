@@ -169,4 +169,57 @@ class FavoriteCollectionOrganizerTest {
             )
         )
     }
+
+    @Test
+    fun resolveInitialPickerFolderId_prefersLastFolderForNewItemsAndKeepsCurrentForExisting() {
+        val folders = listOf(folder(1L, "精品短篇"), folder(2L, "连载追更"))
+
+        // 新收藏：优先记住上次选择的文件夹
+        assertEquals(
+            2L,
+            FavoriteCollectionOrganizer.resolveInitialPickerFolderId(
+                isAlreadyFavorited = false,
+                currentFolderId = null,
+                lastSelectedFolderId = 2L,
+                folders = folders
+            )
+        )
+        // 新收藏：上次选择的文件夹已被删除时回退默认收藏
+        assertNull(
+            FavoriteCollectionOrganizer.resolveInitialPickerFolderId(
+                isAlreadyFavorited = false,
+                currentFolderId = null,
+                lastSelectedFolderId = 999L,
+                folders = folders
+            )
+        )
+        // 新收藏：上次选择默认收藏（null）则仍选默认收藏
+        assertNull(
+            FavoriteCollectionOrganizer.resolveInitialPickerFolderId(
+                isAlreadyFavorited = false,
+                currentFolderId = null,
+                lastSelectedFolderId = null,
+                folders = folders
+            )
+        )
+        // 已收藏条目：保持当前所在文件夹，不被上次选择覆盖
+        assertEquals(
+            1L,
+            FavoriteCollectionOrganizer.resolveInitialPickerFolderId(
+                isAlreadyFavorited = true,
+                currentFolderId = 1L,
+                lastSelectedFolderId = 2L,
+                folders = folders
+            )
+        )
+        // 已收藏条目在默认收藏时保持默认收藏
+        assertNull(
+            FavoriteCollectionOrganizer.resolveInitialPickerFolderId(
+                isAlreadyFavorited = true,
+                currentFolderId = null,
+                lastSelectedFolderId = 2L,
+                folders = folders
+            )
+        )
+    }
 }

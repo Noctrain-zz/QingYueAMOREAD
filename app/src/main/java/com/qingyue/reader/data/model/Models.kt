@@ -127,8 +127,13 @@ data class ChapterContent(
     val title: String,
     val prevChapterId: String?,
     val nextChapterId: String?,
-    val paragraphs: List<ChapterParagraph>
-)
+    val paragraphs: List<ChapterParagraph>,
+    /** 多分页章节中重试后仍未能抓取的子分页数；> 0 表示内容不完整，禁止写入缓存。 */
+    val missingSubPages: Int = 0
+) {
+    val isComplete: Boolean
+        get() = missingSubPages <= 0
+}
 
 data class ChapterLoadResult(
     val content: ChapterContent,

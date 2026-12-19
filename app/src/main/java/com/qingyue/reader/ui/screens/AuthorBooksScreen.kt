@@ -11,11 +11,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -27,6 +29,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -52,32 +55,47 @@ import com.qingyue.reader.data.repository.BookRepository
 import com.qingyue.reader.ui.components.AppleDivider
 import com.qingyue.reader.ui.components.AppleErrorView
 import com.qingyue.reader.ui.components.AppleLoadingView
+import com.qingyue.reader.ui.components.ApplePaginationBar
 import com.qingyue.reader.ui.screens.history.FavoritePickerBottomSheet
 import com.qingyue.reader.ui.theme.LocalAppleColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
 fun AuthorBooksScreen(
     authorId: String?,
     authorName: String,
+    sourceKind: SiteSourceKind? = null,
     repository: BookRepository,
     onBack: () -> Unit,
-    onOpenBook: (String) -> Unit
+    onOpenBook: (String) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val colors = LocalAppleColors.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val prefs by repository.preferences.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
     val verificationVersion by repository.verificationVersion.collectAsStateWithLifecycle()
 
     var pagedBooks by remember { mutableStateOf<PagedBooks?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+    var isPaging by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isChallengeError by remember { mutableStateOf(false) }
+    var lastRequestedPage by remember { mutableIntStateOf(1) }
+    var lastRequestedUrl by remember { mutableStateOf<String?>(null) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
 
-    val resolvedKind = if (!authorId.isNullOrBlank()) {
+    val resolvedKind = sourceKind ?: if (!authorId.isNullOrBlank()) {
         SiteSourceKind.BACKUP_LEGACY
     } else {
         prefs.activeSourceKind
+    }
+    val targetVerifyBaseUrl = if (resolvedKind == SiteSourceKind.PRIMARY_BRANCH) {
+        prefs.primaryBaseUrl
+    } else {
+        prefs.backupBaseUrl
     }
     val effectiveAuthorName = authorName.trim().ifBlank {
         pagedBooks?.title?.removeSuffix("作品集")?.trim().orEmpty()
@@ -96,38 +114,64 @@ fun AuthorBooksScreen(
     }
 
     LaunchedEffect(pagedBooks, authorKey, isFavorited) {
-        val count = pagedBooks?.books?.size ?: 0
-        if (isFavorited && count > 0) {
+        val data = pagedBooks ?: return@LaunchedEffect
+        val count = data.books.size
+        if (isFavorited && count > 0 && data.currentPage <= 1) {
             repository.syncFavoriteAuthorBookCount(authorKey, count)
         }
     }
 
-    fun loadAuthor() {
-        scope.launch {
-            isLoading = true
+    fun loadAuthorPage(targetPage: Int = 1, explicitUrl: String? = null) {
+        val safePage = targetPage.coerceAtLeast(1)
+        lastRequestedPage = safePage
+        lastRequestedUrl = explicitUrl
+        loadJob?.cancel()
+        loadJob = scope.launch {
+            val isFirstLoad = pagedBooks == null
+            if (isFirstLoad) {
+                isLoading = true
+            } else {
+                isPaging = true
+            }
             errorMessage = null
             isChallengeError = false
-            runCatching { repository.getAuthorBooks(authorId, authorName) }
-                .onSuccess { pagedBooks = it }
-                .onFailure { err ->
-                    isChallengeError = err is SiteClient.ChallengeRequiredException ||
-                        err.message?.contains("人机验证") == true
-                    errorMessage = err.message ?: "加载作者作品失败"
+            runCatching {
+                repository.getAuthorBooks(
+                    authorId = authorId,
+                    authorName = authorName,
+                    sourceKind = resolvedKind,
+                    page = safePage,
+                    explicitUrl = explicitUrl
+                )
+            }.onSuccess { result ->
+                pagedBooks = result
+                isLoading = false
+                isPaging = false
+                if (!isFirstLoad) {
+                    listState.scrollToItem(0)
                 }
-            isLoading = false
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                isChallengeError = err is SiteClient.ChallengeRequiredException ||
+                    err.message?.contains("人机验证") == true
+                errorMessage = err.message ?: "加载作者作品失败"
+                isLoading = false
+                isPaging = false
+            }
         }
     }
 
-    LaunchedEffect(authorId, authorName) {
-        loadAuthor()
+    LaunchedEffect(authorId, authorName, resolvedKind) {
+        pagedBooks = null
+        loadAuthorPage(1, null)
     }
 
     var lastVerifyVersion by remember { mutableIntStateOf(verificationVersion) }
     LaunchedEffect(verificationVersion) {
         if (verificationVersion != lastVerifyVersion) {
             lastVerifyVersion = verificationVersion
-            if (pagedBooks == null && errorMessage != null) {
-                loadAuthor()
+            if (errorMessage != null) {
+                loadAuthorPage(lastRequestedPage, lastRequestedUrl)
             }
         }
     }
@@ -179,14 +223,15 @@ fun AuthorBooksScreen(
             isLoading -> AppleLoadingView("正在检索作者全部历史作品...")
             errorMessage != null && pagedBooks == null -> AppleErrorView(
                 errorMessage = errorMessage!!,
-                onRetry = { loadAuthor() },
+                onRetry = { loadAuthorPage(lastRequestedPage, lastRequestedUrl) },
+                onOpenSettings = onOpenSettings,
                 verifyActionLabel = if (isChallengeError || errorMessage?.contains("人机验证") == true) {
                     "打开网页验证"
                 } else {
                     null
                 },
                 onVerifyAction = {
-                    repository.requestManualVerification(prefs.baseUrl)
+                    repository.requestManualVerification(targetVerifyBaseUrl)
                 }
             )
             pagedBooks?.books.isNullOrEmpty() -> {
@@ -200,10 +245,50 @@ fun AuthorBooksScreen(
             }
             else -> {
                 val data = pagedBooks!!
+                val totalPages = maxOf(1, data.totalPages, data.currentPage)
                 LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp)
                 ) {
-                    item {
+                    if (errorMessage != null) {
+                        item(key = "author_inline_error") {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 10.dp),
+                                color = colors.card,
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = errorMessage.orEmpty(),
+                                        color = colors.accent,
+                                        fontSize = 12.5.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isChallengeError || errorMessage?.contains("人机验证") == true) {
+                                        TextButton(onClick = { repository.requestManualVerification(targetVerifyBaseUrl) }) {
+                                            Text("去验证", color = colors.accent, fontSize = 12.5.sp)
+                                        }
+                                    }
+                                    TextButton(onClick = { loadAuthorPage(lastRequestedPage, lastRequestedUrl) }) {
+                                        Text("重试", color = colors.accentBlue, fontSize = 12.5.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "author_header") {
                         Text(
                             text = data.title,
                             style = MaterialTheme.typography.headlineSmall,
@@ -216,7 +301,11 @@ fun AuthorBooksScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "共收录 ${data.books.size} 部作品",
+                                text = if (totalPages > 1) {
+                                    "本页 ${data.books.size} 部作品 · 第 ${data.currentPage}/$totalPages 页"
+                                } else {
+                                    "共收录 ${data.books.size} 部作品"
+                                },
                                 color = colors.secondaryText,
                                 fontSize = 13.sp
                             )
@@ -252,7 +341,10 @@ fun AuthorBooksScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                     }
 
-                    itemsIndexed(data.books, key = { _, b -> b.bookId }) { idx, book ->
+                    itemsIndexed(
+                        data.books,
+                        key = { idx, b -> "${data.currentPage}_${idx}_${b.bookId}" }
+                    ) { idx, book ->
                         val shape = when {
                             data.books.size == 1 -> RoundedCornerShape(14.dp)
                             idx == 0 -> RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
@@ -273,6 +365,30 @@ fun AuthorBooksScreen(
                                     AppleDivider(indent = 16.dp)
                                 }
                             }
+                        }
+                    }
+
+                    if (totalPages > 1 || data.nextPageUrl != null || data.prevPageUrl != null) {
+                        item(key = "author_pagination") {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            ApplePaginationBar(
+                                currentPage = data.currentPage,
+                                totalPages = totalPages,
+                                hasPrev = data.currentPage > 1 || data.prevPageUrl != null,
+                                hasNext = data.currentPage < totalPages || data.nextPageUrl != null,
+                                isLoading = isPaging,
+                                onPrev = {
+                                    val prev = (data.currentPage - 1).coerceAtLeast(1)
+                                    loadAuthorPage(prev, data.prevPageUrl ?: data.pageUrls[prev])
+                                },
+                                onNext = {
+                                    val next = data.currentPage + 1
+                                    loadAuthorPage(next, data.nextPageUrl ?: data.pageUrls[next])
+                                },
+                                onJumpToPage = { page ->
+                                    loadAuthorPage(page, data.pageUrls[page])
+                                }
+                            )
                         }
                     }
                 }

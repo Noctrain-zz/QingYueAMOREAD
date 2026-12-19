@@ -306,6 +306,7 @@ object SiteParser {
         }
         val books = doc.select(".mod.block.book-all-list > .bd > ul > li.column-2, .mod.block.book-all-list > .bd ul > li")
             .mapNotNull { parseBookListItem(it, baseUrl, isSearchPage = false) }
+            .distinctBy { it.bookId }
         val pageInfo = parsePagination(doc, baseUrl, 1)
         return PagedBooks(
             title = title,
@@ -1185,7 +1186,7 @@ object SiteParser {
         return null
     }
 
-    private fun extractChapterSubPageNo(href: String): Int? {
+    fun extractChapterSubPageNo(href: String): Int? {
         extractParam(href, "fenye")?.toIntOrNull()?.let { return it }
         Regex("/view/\\d+_(\\d+)\\.html", RegexOption.IGNORE_CASE).find(href)?.let {
             return it.groupValues[1].toIntOrNull()

@@ -69,10 +69,12 @@ fun ReaderTocSheet(
     selectedPage: Int,
     isReversed: Boolean,
     isLoadingPage: Boolean,
+    pageError: String?,
     tocScrollTarget: Pair<Long, Int>?,
     activeChapterId: String?,
     bookDisplayTitle: String,
     readChapterIds: Set<String>,
+    cachedChapterIds: Set<String>,
     chapterBookmarks: List<ChapterBookmarkEntity>,
     tocListState: LazyListState,
     palette: ReaderPalette,
@@ -123,9 +125,13 @@ fun ReaderTocSheet(
     if (showJumpDialog) {
         val estPerPage = maxOf(catalogTracker.pageSizeEstimate, catalogTracker.loadedPages[1]?.size ?: 0, 20)
         val estMax = maxOf(catalogTracker.chapters.size, catalogTracker.totalPages * estPerPage)
+        val parsedJumpNum = jumpInput.toIntOrNull()
         AlertDialog(
             onDismissRequest = { showJumpDialog = false },
-            title = { Text("跳转至指定章节") },
+            containerColor = palette.barBackground,
+            titleContentColor = palette.text,
+            textContentColor = palette.secondaryText,
+            title = { Text("跳转至指定章节", color = palette.text) },
             text = {
                 Column {
                     Text(
@@ -162,22 +168,23 @@ fun ReaderTocSheet(
                 }
             },
             confirmButton = {
+                val canJump = parsedJumpNum != null && parsedJumpNum > 0
                 TextButton(
+                    enabled = canJump,
                     onClick = {
-                        val num = jumpInput.toIntOrNull()
-                        if (num != null && num > 0) {
+                        if (parsedJumpNum != null && parsedJumpNum > 0) {
                             showJumpDialog = false
                             selectedTab = 0
-                            onJumpToChapterNumber(num)
+                            onJumpToChapterNumber(parsedJumpNum)
                         }
                     }
                 ) {
-                    Text("跳转", color = accentColor)
+                    Text("跳转", color = if (canJump) accentColor else palette.secondaryText.copy(alpha = 0.45f))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showJumpDialog = false }) {
-                    Text("取消")
+                    Text("取消", color = palette.secondaryText)
                 }
             }
         )
@@ -381,14 +388,33 @@ fun ReaderTocSheet(
                                 modifier = Modifier.size(24.dp)
                             )
                         }
+                    } else if (pageError != null && pageChapters.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = pageError,
+                                    color = palette.secondaryText,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                TextButton(onClick = { onSelectPage(selectedPage) }) {
+                                    Text("点击重试", color = accentColor, fontSize = 13.sp)
+                                }
+                            }
+                        }
                     } else {
                         LazyColumn(
                             state = tocListState,
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            itemsIndexed(pageChapters, key = { _, ch -> ch.chapterId }) { idx, ch ->
+                            itemsIndexed(
+                                pageChapters,
+                                key = { idx, ch -> "${selectedPage}_${idx}_${ch.chapterId}" }
+                            ) { idx, ch ->
                                 val isCurrent = ch.chapterId == activeChapterId
                                 val isRead = !isCurrent && ch.chapterId in readChapterIds
+                                val isCached = ch.chapterId in cachedChapterIds
                                 val isStarred = ch.chapterId in bookmarkedIdSet
                                 val cleanTitle = SiteParser.cleanChapterTitle(ch.title, bookDisplayTitle)
                                 val titleColor = when {
@@ -423,6 +449,14 @@ fun ReaderTocSheet(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
                                         )
+                                        if (isCached) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "已缓存",
+                                                color = palette.secondaryText.copy(alpha = 0.65f),
+                                                fontSize = 10.sp
+                                            )
+                                        }
                                         if (isRead) {
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(

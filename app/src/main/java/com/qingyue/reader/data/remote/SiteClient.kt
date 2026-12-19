@@ -2,8 +2,15 @@ package com.qingyue.reader.data.remote
 
 import android.webkit.CookieManager
 import com.qingyue.reader.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -14,6 +21,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import okio.BufferedSource
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -134,9 +144,9 @@ class SiteClient(
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(true)
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .writeTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val original = chain.request()
             val origin = "${original.url.scheme}://${original.url.host}"
@@ -200,8 +210,14 @@ class SiteClient(
 
     fun primeVerifiedHtml(url: String, html: String) {
         if (html.length <= 200 || isCloudflareChallengeHtml(200, null, null, html)) return
+        val now = System.currentTimeMillis()
+        primedHtmlCache.entries.removeIf { (_, entry) -> now - entry.first > primedHtmlTtlMs }
+        while (primedHtmlCache.size >= 4) {
+            val oldestKey = primedHtmlCache.entries.minByOrNull { it.value.first }?.key ?: break
+            primedHtmlCache.remove(oldestKey)
+        }
         val key = normalizeCacheUrl(url)
-        primedHtmlCache[key] = System.currentTimeMillis() to html
+        primedHtmlCache[key] = now to html
         logVerify("Primed verified HTML for $key (${html.length} chars)")
     }
 
@@ -212,7 +228,9 @@ class SiteClient(
             cookieStore.remove(host)
             webViewFallbackHosts.remove(host)
             webViewHtmlFetcher?.clearFallbackHost(host)
-            primedHtmlCache.keys.removeAll { it.contains("://$host", ignoreCase = true) }
+            primedHtmlCache.keys.removeAll { cachedUrl ->
+                cachedUrl.toHttpUrlOrNull()?.host.equals(host, ignoreCase = true)
+            }
         }
         if (useWebViewCookies) {
             runCatching {
@@ -274,12 +292,14 @@ class SiteClient(
         }
     }
 
-    suspend fun getRawHtml(fullUrl: String): String = withContext(Dispatchers.IO) {
-        val cacheKey = normalizeCacheUrl(fullUrl)
-        primedHtmlCache.remove(cacheKey)?.let { (ts, cachedHtml) ->
-            if ((System.currentTimeMillis() - ts) < primedHtmlTtlMs) {
-                logVerify("Served primed HTML for $cacheKey")
-                return@withContext cachedHtml
+    suspend fun getRawHtml(fullUrl: String, usePrimedCache: Boolean = true): String = withContext(Dispatchers.IO) {
+        if (usePrimedCache) {
+            val cacheKey = normalizeCacheUrl(fullUrl)
+            primedHtmlCache.remove(cacheKey)?.let { (ts, cachedHtml) ->
+                if ((System.currentTimeMillis() - ts) < primedHtmlTtlMs) {
+                    logVerify("Served primed HTML for $cacheKey")
+                    return@withContext cachedHtml
+                }
             }
         }
 
@@ -461,40 +481,80 @@ class SiteClient(
         runCatching {
             val start = System.currentTimeMillis()
             val normalized = baseUrl.trimEnd('/')
-            getRawHtml("$normalized/")
+            getRawHtml("$normalized/", usePrimedCache = false)
             System.currentTimeMillis() - start
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
     }
 
-    private fun executeForHtml(request: Request): String {
-        okHttpClient.newCall(request).execute().use { response ->
-            val body = response.body
-            val contentLength = body?.contentLength() ?: -1L
-            if (contentLength > MAX_HTML_RESPONSE_BYTES) {
-                throw IOException("网页响应体积过大")
-            }
-            val bytes = body?.source()?.let { readBoundedBytes(it, MAX_HTML_RESPONSE_BYTES) } ?: ByteArray(0)
-            val headerCharset = body?.contentType()?.charset()
-            val charset = detectCharset(bytes, headerCharset)
-            val html = if (bytes.isNotEmpty()) String(bytes, charset) else ""
-
-            val cfMitigated = response.header("Cf-Mitigated")
-            val serverHeader = response.header("Server")
-            if (isCloudflareChallengeHtml(response.code, cfMitigated, serverHeader, html)) {
-                throw ChallengeRequiredException(
-                    challengeUrl = response.request.url.toString(),
-                    host = response.request.url.host
-                )
-            }
-
-            if (!response.isSuccessful) {
-                throw HttpStatusException(response.code)
-            }
-            if (bytes.isEmpty()) {
-                throw IOException("响应内容为空")
-            }
-            return html
+    private suspend fun executeForHtml(request: Request): String {
+        val call = okHttpClient.newCall(request)
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { call.cancel() }
         }
+        return try {
+            val response = awaitResponse(call)
+            response.use { res ->
+                val body = res.body
+                val contentLength = body?.contentLength() ?: -1L
+                if (contentLength > MAX_HTML_RESPONSE_BYTES) {
+                    throw IOException("网页响应体积过大")
+                }
+                val bytes = body?.source()?.let { readBoundedBytes(it, MAX_HTML_RESPONSE_BYTES) } ?: ByteArray(0)
+                val headerCharset = body?.contentType()?.charset()
+                val charset = detectCharset(bytes, headerCharset)
+                val html = if (bytes.isNotEmpty()) String(bytes, charset) else ""
+
+                val cfMitigated = res.header("Cf-Mitigated")
+                val serverHeader = res.header("Server")
+                if (isCloudflareChallengeHtml(res.code, cfMitigated, serverHeader, html)) {
+                    throw ChallengeRequiredException(
+                        challengeUrl = res.request.url.toString(),
+                        host = res.request.url.host
+                    )
+                }
+
+                if (!res.isSuccessful) {
+                    throw HttpStatusException(res.code)
+                }
+                if (bytes.isEmpty()) {
+                    throw IOException("响应内容为空")
+                }
+                html
+            }
+        } catch (e: IOException) {
+            if (!currentCoroutineContext().job.isActive) {
+                throw CancellationException("Request cancelled", e)
+            }
+            throw e
+        } finally {
+            cancelHandle.dispose()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun awaitResponse(call: Call): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response) {
+                        runCatching { response.close() }
+                    }
+                } else {
+                    runCatching { response.close() }
+                }
+            }
+        })
     }
 
     class HttpStatusException(val code: Int) : IOException("请求失败 (HTTP $code)")

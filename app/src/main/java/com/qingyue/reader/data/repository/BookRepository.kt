@@ -2,13 +2,17 @@ package com.qingyue.reader.data.repository
 
 import androidx.room.withTransaction
 import com.qingyue.reader.data.local.AppDatabase
+import com.qingyue.reader.data.local.BackupImportSummary
 import com.qingyue.reader.data.local.BookmarkEntity
 import com.qingyue.reader.data.local.ChapterBookmarkEntity
 import com.qingyue.reader.data.local.FavoriteAuthorEntity
 import com.qingyue.reader.data.local.FavoriteFolderEntity
+import com.qingyue.reader.data.local.LocalBackupManager
 import com.qingyue.reader.data.local.ReadChapterEntity
 import com.qingyue.reader.data.local.ReadingHistoryEntity
 import com.qingyue.reader.data.local.UserPreferencesRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import com.qingyue.reader.data.model.BookDetail
 import com.qingyue.reader.data.model.BookSummary
 import com.qingyue.reader.data.model.ChapterContent
@@ -30,6 +34,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +51,16 @@ data class ChallengePrompt(
     val url: String,
     val host: String,
     val timestamp: Long = System.currentTimeMillis()
+)
+
+data class OfflineDownloadState(
+    val bookId: String,
+    val bookTitle: String,
+    val total: Int,
+    val completed: Int,
+    val failed: Int = 0,
+    val isRunning: Boolean = true,
+    val statusMessage: String? = null
 )
 
 class BookRepository(
@@ -65,6 +80,7 @@ class BookRepository(
     private val mirrorRouter = MirrorRouter()
     private val chapterCacheStore = ChapterCacheStore(db.chapterCacheDao(), persistenceScope)
     private val introIndexStore = IntroIndexStore(introIndexFile, persistenceScope)
+    private val localBackupManager = LocalBackupManager(db, preferences)
     private val pseudoStaticChapterRoute = ConcurrentHashMap<String, Boolean>()
     private val catalogCacheLock = Any()
     private val bookCatalogCache = object : LinkedHashMap<String, MutableMap<Int, BookDetail>>(16, 0.75f, true) {
@@ -79,7 +95,23 @@ class BookRepository(
     private val _verificationVersion = MutableStateFlow(0)
     val verificationVersion: StateFlow<Int> = _verificationVersion.asStateFlow()
 
+    private val _offlineDownload = MutableStateFlow<OfflineDownloadState?>(null)
+    val offlineDownload: StateFlow<OfflineDownloadState?> = _offlineDownload.asStateFlow()
+    private val offlineTaskToken = java.util.concurrent.atomic.AtomicLong(0L)
+    private var offlineDownloadJob: Job? = null
+
+    /** 应用级 IO 协程作用域，供备份导入/导出等跨页面操作使用，避免切换 Tab 中断。 */
+    val appIoScope: CoroutineScope
+        get() = persistenceScope
+
     companion object {
+        /** 子分页前台抓取轮次（首轮 + 最多 1 轮失败重试/续页发现）。 */
+        private const val MAX_SUBPAGE_ROUNDS = 2
+        private const val SUBPAGE_RETRY_BACKOFF_MS = 350L
+        private const val MAX_SUBPAGES_PER_CHAPTER = 40
+        /** 前台首屏复用在途预加载的最大等待时长；超时后立刻走两段式首屏直出，避免被多分页预加载卡死。 */
+        private const val PREFETCH_JOIN_TIMEOUT_MS = 3_500L
+
         fun buildAuthorKey(
             sourceKind: SiteSourceKind,
             authorId: String?,
@@ -327,12 +359,19 @@ class BookRepository(
         return remote.copy(books = mergedBooks)
     }
 
-    suspend fun getAuthorBooks(authorId: String?, authorName: String): PagedBooks {
-        val kind = if (!authorId.isNullOrBlank()) {
+    suspend fun getAuthorBooks(
+        authorId: String?,
+        authorName: String,
+        sourceKind: SiteSourceKind? = null,
+        page: Int = 1,
+        explicitUrl: String? = null
+    ): PagedBooks {
+        val kind = sourceKind ?: if (!authorId.isNullOrBlank()) {
             SiteSourceKind.BACKUP_LEGACY
         } else {
             preferences.getActiveSourceKind()
         }
+        val safePage = page.coerceAtLeast(1)
 
         return executeForSourceWithBase(kind) { baseUrl ->
             val cleanName = authorName.trim()
@@ -340,22 +379,45 @@ class BookRepository(
                 if (cleanName.isEmpty()) {
                     return@executeForSourceWithBase PagedBooks("作者作品集", emptyList(), 1, 1, null)
                 }
+                if (!explicitUrl.isNullOrBlank()) {
+                    val html = siteClient.getRawHtml(explicitUrl)
+                    val parsed = if (explicitUrl.contains("author.php", ignoreCase = true)) {
+                        BranchSiteParser.parseAuthorBooks(html, baseUrl, cleanName)
+                    } else {
+                        val s = BranchSiteParser.parseSearch(html, baseUrl, safePage)
+                        val matched = s.books.filter {
+                            it.author.equals(cleanName, ignoreCase = true) ||
+                                it.author.contains(cleanName, ignoreCase = true)
+                        }
+                        s.copy(
+                            title = "${cleanName}作品集",
+                            books = matched.ifEmpty { s.books }
+                        )
+                    }
+                    return@executeForSourceWithBase parsed.copy(currentPage = safePage)
+                }
                 val encodedAuthor = URLEncoder.encode(cleanName, "GBK")
+                val authorPath = if (safePage <= 1) {
+                    "/author.php?author=$encodedAuthor"
+                } else {
+                    "/author.php?author=$encodedAuthor&page=$safePage"
+                }
                 val authorPage = runCatching {
-                    val html = siteClient.getHtml(baseUrl, "/author.php?author=$encodedAuthor")
+                    val html = siteClient.getHtml(baseUrl, authorPath)
                     BranchSiteParser.parseAuthorBooks(html, baseUrl, cleanName)
                 }
                 authorPage.exceptionOrNull()?.let { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
                     if (err is SiteClient.ChallengeRequiredException) throw err
                 }
                 val parsedAuthor = authorPage.getOrNull()
                 if (parsedAuthor != null && parsedAuthor.books.isNotEmpty()) {
-                    return@executeForSourceWithBase parsedAuthor
+                    return@executeForSourceWithBase parsedAuthor.copy(currentPage = safePage)
                 }
 
                 if (cleanName.toByteArray(Charset.forName("GBK")).size >= 3) {
-                    val searchHtml = siteClient.postBranchSearchHtml(baseUrl, cleanName, 1)
-                    val searchResult = BranchSiteParser.parseSearch(searchHtml, baseUrl, 1)
+                    val searchHtml = siteClient.postBranchSearchHtml(baseUrl, cleanName, safePage)
+                    val searchResult = BranchSiteParser.parseSearch(searchHtml, baseUrl, safePage)
                     val matched = searchResult.books.filter {
                         it.author.equals(cleanName, ignoreCase = true) ||
                             it.author.contains(cleanName, ignoreCase = true)
@@ -370,44 +432,74 @@ class BookRepository(
                         pageUrls = searchResult.pageUrls
                     )
                 }
-                return@executeForSourceWithBase PagedBooks("${cleanName}作品集", emptyList(), 1, 1, null)
+                return@executeForSourceWithBase PagedBooks("${cleanName}作品集", emptyList(), safePage, 1, null)
+            }
+
+            if (!explicitUrl.isNullOrBlank()) {
+                val html = siteClient.getRawHtml(explicitUrl)
+                val parsed = if (explicitUrl.contains("/writer/", ignoreCase = true) ||
+                    explicitUrl.contains("type=zuozhe", ignoreCase = true)
+                ) {
+                    SiteParser.parseAuthorBooks(html, baseUrl, authorName)
+                } else {
+                    val s = SiteParser.parseSearch(html, baseUrl, safePage)
+                    val matched = s.books.filter {
+                        it.author.equals(cleanName, ignoreCase = true) ||
+                            it.author.contains(cleanName, ignoreCase = true)
+                    }
+                    s.copy(
+                        title = "${cleanName}作品集",
+                        books = matched.ifEmpty { s.books }
+                    )
+                }
+                return@executeForSourceWithBase parsed.copy(currentPage = safePage)
             }
 
             if (!authorId.isNullOrBlank()) {
-                try {
-                    val html = siteClient.getHtml(baseUrl, "/writer/$authorId.html")
-                    val parsed = SiteParser.parseAuthorBooks(html, baseUrl, authorName)
-                    if (parsed.books.isNotEmpty()) return@executeForSourceWithBase parsed
-                } catch (e: SiteClient.HttpStatusException) {
-                    if (e.code != 404) throw e
+                if (safePage <= 1) {
+                    try {
+                        val html = siteClient.getHtml(baseUrl, "/writer/$authorId.html")
+                        val parsed = SiteParser.parseAuthorBooks(html, baseUrl, authorName)
+                        if (parsed.books.isNotEmpty()) return@executeForSourceWithBase parsed
+                    } catch (e: SiteClient.HttpStatusException) {
+                        if (e.code != 404) throw e
+                    }
                 }
-                val wapHtml = siteClient.getHtml(baseUrl, "/wap.php?action=list&type=zuozhe&id=$authorId")
+                val wapPath = if (safePage <= 1) {
+                    "/wap.php?action=list&type=zuozhe&id=$authorId"
+                } else {
+                    "/wap.php?action=list&type=zuozhe&id=$authorId&page=$safePage"
+                }
+                val wapHtml = siteClient.getHtml(baseUrl, wapPath)
                 return@executeForSourceWithBase SiteParser.parseAuthorBooks(wapHtml, baseUrl, authorName)
+                    .copy(currentPage = safePage)
             }
 
             if (cleanName.isEmpty()) {
                 return@executeForSourceWithBase PagedBooks("作者作品集", emptyList(), 1, 1, null)
             }
 
-            val searchHtml = siteClient.postSearchHtml(baseUrl, cleanName, 1, null, useGbk = false)
-            var searchResult = SiteParser.parseSearch(searchHtml, baseUrl, 1)
+            val searchHtml = siteClient.postSearchHtml(baseUrl, cleanName, safePage, null, useGbk = false)
+            var searchResult = SiteParser.parseSearch(searchHtml, baseUrl, safePage)
             if (searchResult.books.isEmpty() && searchHtml.contains("GBK", ignoreCase = true)) {
-                val gbkHtml = siteClient.postSearchHtml(baseUrl, cleanName, 1, null, useGbk = true)
-                searchResult = SiteParser.parseSearch(gbkHtml, baseUrl, 1)
+                val gbkHtml = siteClient.postSearchHtml(baseUrl, cleanName, safePage, null, useGbk = true)
+                searchResult = SiteParser.parseSearch(gbkHtml, baseUrl, safePage)
             }
 
             val matched = searchResult.books.filter {
                 it.author.equals(cleanName, ignoreCase = true) ||
                     it.author.contains(cleanName, ignoreCase = true)
             }
-            val discoveredAuthorId = matched.firstOrNull { !it.authorId.isNullOrBlank() }?.authorId
-            if (!discoveredAuthorId.isNullOrBlank()) {
-                val writerResult = runCatching {
-                    val writerHtml = siteClient.getHtml(baseUrl, "/writer/$discoveredAuthorId.html")
-                    SiteParser.parseAuthorBooks(writerHtml, baseUrl, cleanName)
-                }.getOrNull()
-                if (writerResult != null && writerResult.books.isNotEmpty()) {
-                    return@executeForSourceWithBase writerResult
+            if (safePage <= 1) {
+                val discoveredAuthorId = matched.firstOrNull { !it.authorId.isNullOrBlank() }?.authorId
+                if (!discoveredAuthorId.isNullOrBlank()) {
+                    val writerResult = runCatching {
+                        val writerHtml = siteClient.getHtml(baseUrl, "/writer/$discoveredAuthorId.html")
+                        SiteParser.parseAuthorBooks(writerHtml, baseUrl, cleanName)
+                    }.getOrNull()
+                    if (writerResult != null && writerResult.books.isNotEmpty()) {
+                        return@executeForSourceWithBase writerResult
+                    }
                 }
             }
 
@@ -551,7 +643,9 @@ class BookRepository(
                     chapterId = chapterId,
                     activeBaseUrl = stage1.activeBaseUrl,
                     baseContent = stage1.content,
-                    remainingPageUrls = stage1.remainingPageUrls
+                    remainingPageUrls = stage1.remainingPageUrls,
+                    maxRounds = 1,
+                    notifyChallenge = false
                 )
             }
         }
@@ -575,7 +669,10 @@ class BookRepository(
                 return ChapterLoadResult(inMemory, emptyList(), currentBase)
             }
 
-            chapterCacheStore.awaitInFlightPrefetch(currentBase, chapterId)?.let { prefetched ->
+            // 限时复用在途预加载：若后台仍在慢速拉取多分页，超时后立即回退两段式首屏直出，避免阻塞开章
+            withTimeoutOrNull(PREFETCH_JOIN_TIMEOUT_MS) {
+                chapterCacheStore.awaitInFlightPrefetch(currentBase, chapterId)
+            }?.let { prefetched ->
                 return ChapterLoadResult(
                     prefetched,
                     emptyList(),
@@ -646,8 +743,9 @@ class BookRepository(
             bookId = firstPage.bookId,
             bookTitle = firstPage.bookTitle,
             title = firstPage.title,
-            prevChapterId = firstPage.prevChapterId,
-            nextChapterId = firstPage.nextChapterId,
+            // 多分页章节第 1 页的「下一页」常指向本章 `_2.html`，会被解析为本章自身 ID，需剔除自引用
+            prevChapterId = firstPage.prevChapterId?.takeIf { it != chapterId },
+            nextChapterId = firstPage.nextChapterId?.takeIf { it != chapterId },
             paragraphs = firstPage.paragraphs
         )
 
@@ -666,59 +764,133 @@ class BookRepository(
         chapterId: String,
         activeBaseUrl: String,
         baseContent: ChapterContent,
-        remainingPageUrls: List<String>
+        remainingPageUrls: List<String>,
+        maxRounds: Int = MAX_SUBPAGE_ROUNDS,
+        notifyChallenge: Boolean = true,
+        rethrowChallenge: Boolean = false
     ): ChapterContent {
         if (remainingPageUrls.isEmpty()) return baseContent
         val kind = SourceIds.kindOf(chapterId)
-        val rawBookId = SourceIds.decodePrimaryChapterId(chapterId)?.first
+        val decodedPrimary = SourceIds.decodePrimaryChapterId(chapterId)
+        val rawBookId = decodedPrimary?.first
             ?: baseContent.bookId?.let { SourceIds.decodeRawBookId(it) }
             ?: ""
+        val isBranch = kind == SiteSourceKind.PRIMARY_BRANCH && rawBookId.isNotBlank()
 
-        val subPages = coroutineScope {
-            remainingPageUrls.map { subUrl ->
-                async {
-                    chapterCacheStore.withSubPagePermit {
-                        runCatching {
-                            val subHtml = siteClient.getHtml(activeBaseUrl, subUrl)
-                            if (kind == SiteSourceKind.PRIMARY_BRANCH && rawBookId.isNotBlank()) {
-                                BranchSiteParser.parseChapterPage(
-                                    html = subHtml,
-                                    baseUrl = activeBaseUrl,
-                                    encodedBookId = SourceIds.encodePrimaryBookId(rawBookId),
-                                    encodedChapterId = chapterId
-                                )
-                            } else {
-                                SiteParser.parseChapterPage(subHtml, activeBaseUrl, chapterId)
-                            }
-                        }.getOrNull()
+        fun subPageNoOf(url: String): Int? = if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+            BranchSiteParser.extractChapterSubPageNo(url)
+        } else {
+            SiteParser.extractChapterSubPageNo(url)
+        }
+
+        // 仅接受仍属于本章的分页链接，防止误抓相邻章节分页造成内容重复
+        fun belongsToThisChapter(url: String): Boolean = if (kind == SiteSourceKind.PRIMARY_BRANCH) {
+            decodedPrimary == null || BranchSiteParser.extractRawChapterId(url) == decodedPrimary.second
+        } else {
+            SiteParser.extractChapterId(url) == chapterId
+        }
+
+        val challengeHitRef = java.util.concurrent.atomic.AtomicReference<SiteClient.ChallengeRequiredException?>(null)
+        suspend fun fetchSubPage(subUrl: String) = chapterCacheStore.withSubPagePermit {
+            try {
+                val subHtml = siteClient.getHtml(activeBaseUrl, subUrl)
+                if (isBranch) {
+                    BranchSiteParser.parseChapterPage(
+                        html = subHtml,
+                        baseUrl = activeBaseUrl,
+                        encodedBookId = SourceIds.encodePrimaryBookId(rawBookId),
+                        encodedChapterId = chapterId
+                    )
+                } else {
+                    SiteParser.parseChapterPage(subHtml, activeBaseUrl, chapterId)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: SiteClient.ChallengeRequiredException) {
+                challengeHitRef.compareAndSet(null, e)
+                null
+            } catch (e: Exception) {
+                null
+            }
+        }
+
+        // pageNo -> url；按页码去重，保证同一分页不会因链接形式不同被重复拼接
+        val knownPages = sortedMapOf<Int, String>()
+        remainingPageUrls.forEachIndexed { idx, url ->
+            val pageNo = subPageNoOf(url) ?: (idx + 2)
+            if (pageNo > 1) knownPages.putIfAbsent(pageNo, url)
+        }
+        val fetchedPages = sortedMapOf<Int, com.qingyue.reader.data.model.ParsedChapterPage>()
+
+        val safeMaxRetryRounds = maxRounds.coerceAtLeast(1)
+        var failedRetryRounds = 0
+        var discoveryHops = 0
+        var lastRoundHadFailure = false
+        while (failedRetryRounds < safeMaxRetryRounds && discoveryHops < MAX_SUBPAGES_PER_CHAPTER) {
+            val targets = knownPages.filterKeys { it !in fetchedPages }
+            if (targets.isEmpty()) break
+            // 遇到人机验证时重试只会反复触发 WebView 兜底抓取，直接停止，交给用户验证后自动/手动恢复
+            if (challengeHitRef.get() != null) break
+            if (lastRoundHadFailure) delay(SUBPAGE_RETRY_BACKOFF_MS * failedRetryRounds)
+            val results = coroutineScope {
+                targets.map { (pageNo, url) -> async { pageNo to fetchSubPage(url) } }.awaitAll()
+            }
+            var roundSucceededAny = false
+            lastRoundHadFailure = false
+            results.forEach { (pageNo, parsed) ->
+                if (parsed == null) {
+                    lastRoundHadFailure = true
+                    return@forEach
+                }
+                roundSucceededAny = true
+                fetchedPages[pageNo] = parsed
+                // 分页导航只显示部分页码时，从后续分页继续发现更多页码，避免长章尾部缺失
+                parsed.remainingPageUrls.forEach { discovered ->
+                    val no = subPageNoOf(discovered)
+                    if (no != null && no > 1 && no !in knownPages &&
+                        knownPages.size < MAX_SUBPAGES_PER_CHAPTER && belongsToThisChapter(discovered)
+                    ) {
+                        knownPages[no] = discovered
                     }
                 }
-            }.awaitAll()
+            }
+            discoveryHops++
+            if (lastRoundHadFailure || !roundSucceededAny) {
+                failedRetryRounds++
+            }
         }
 
-        val loadedSubPages = subPages.filterNotNull()
+        val challengeHit = challengeHitRef.get()
+        if (challengeHit != null) {
+            if (notifyChallenge) {
+                notifyChallengeRequired(challengeHit.challengeUrl, challengeHit.host)
+            }
+            if (rethrowChallenge) {
+                throw challengeHit
+            }
+        }
+
+        val orderedSubPages = fetchedPages.values.toList()
         val pageParagraphLists = mutableListOf<List<com.qingyue.reader.data.model.ChapterParagraph>>()
         pageParagraphLists.add(baseContent.paragraphs)
-        var resolvedPrev = baseContent.prevChapterId
-        var resolvedNext = baseContent.nextChapterId
+        orderedSubPages.forEach { pageParagraphLists.add(it.paragraphs) }
 
-        loadedSubPages.forEach { subPage ->
-            pageParagraphLists.add(subPage.paragraphs)
-            if (resolvedNext == null && subPage.nextChapterId != null) {
-                resolvedNext = subPage.nextChapterId
-            }
-            if (resolvedPrev == null && subPage.prevChapterId != null) {
-                resolvedPrev = subPage.prevChapterId
-            }
-        }
+        val resolvedPrev = baseContent.prevChapterId?.takeIf { it != chapterId }
+            ?: orderedSubPages.firstNotNullOfOrNull { it.prevChapterId?.takeIf { id -> id != chapterId } }
+        // 下一章以末个分页的「下一页」为准（前面分页的 next 通常指向本章下一分页）
+        val resolvedNext = orderedSubPages.asReversed()
+            .firstNotNullOfOrNull { it.nextChapterId?.takeIf { id -> id != chapterId } }
+            ?: baseContent.nextChapterId?.takeIf { it != chapterId }
         val mergedParagraphs = SiteParser.mergeParagraphBoundaries(pageParagraphLists)
+        val missingCount = knownPages.keys.count { it !in fetchedPages }
 
         val fullContent = baseContent.copy(
             prevChapterId = resolvedPrev,
             nextChapterId = resolvedNext,
-            paragraphs = mergedParagraphs
+            paragraphs = mergedParagraphs,
+            missingSubPages = missingCount
         )
-        if (subPages.all { it != null } && fullContent.paragraphs.isNotEmpty()) {
+        if (missingCount == 0 && fullContent.paragraphs.isNotEmpty()) {
             chapterCacheStore.saveChapter(activeBaseUrl, fullContent)
         }
         return fullContent
@@ -802,6 +974,8 @@ class BookRepository(
                 mirrorRouter.markHealthy(fallbackMirror)
                 preferences.setBackupBaseUrl(fallbackMirror)
                 result to fallbackMirror
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: SiteClient.ChallengeRequiredException) {
                 if (notifyChallenge) {
                     notifyChallengeRequired(e.challengeUrl, e.host)
@@ -822,6 +996,9 @@ class BookRepository(
                 return firstAttempt.getOrThrow() to currentBase
             }
             primaryErr = firstAttempt.exceptionOrNull()
+            if (primaryErr is kotlinx.coroutines.CancellationException) {
+                throw primaryErr
+            }
             if (primaryErr is SiteClient.ChallengeRequiredException) {
                 if (notifyChallenge) {
                     notifyChallengeRequired(primaryErr.challengeUrl, primaryErr.host)
@@ -832,7 +1009,9 @@ class BookRepository(
         }
 
         val releaseMirrors = if (SiteCatalog.RELEASE_PAGE_URL.isNotBlank()) {
-            runCatching { syncMirrorsFromReleasePage().getOrNull() }.getOrNull().orEmpty()
+            runCatching { syncMirrorsFromReleasePage().getOrNull() }
+                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                .getOrNull().orEmpty()
         } else {
             mirrorRouter.getKnownMirrors()
         }
@@ -849,6 +1028,9 @@ class BookRepository(
                 return attempt.getOrThrow() to candidate
             }
             val candidateErr = attempt.exceptionOrNull()
+            if (candidateErr is kotlinx.coroutines.CancellationException) {
+                throw candidateErr
+            }
             if (candidateErr is SiteClient.ChallengeRequiredException) {
                 if (notifyChallenge) {
                     notifyChallengeRequired(candidateErr.challengeUrl, candidateErr.host)
@@ -868,6 +1050,9 @@ class BookRepository(
                 return lastResort.getOrThrow() to currentBase
             }
             val err = lastResort.exceptionOrNull()
+            if (err is kotlinx.coroutines.CancellationException) {
+                throw err
+            }
             if (err is SiteClient.ChallengeRequiredException) {
                 if (notifyChallenge) {
                     notifyChallengeRequired(err.challengeUrl, err.host)
@@ -972,6 +1157,7 @@ class BookRepository(
                 folderId = folderId
             )
         )
+        preferences.setLastFavoriteFolderId(folderId)
     }
 
     suspend fun removeBookmark(bookId: String) {
@@ -1037,6 +1223,7 @@ class BookRepository(
                 folderId = folderId
             )
         )
+        preferences.setLastFavoriteFolderId(folderId)
         return true
     }
 
@@ -1078,6 +1265,188 @@ class BookRepository(
 
     fun observeFavoriteFolders(): Flow<List<FavoriteFolderEntity>> = favoriteFolderDao.observeAll()
 
+    fun observeCachedChapterIds(bookId: String): Flow<Set<String>> =
+        chapterCacheStore.observeCachedChapterIds(bookId).map { it.toSet() }
+
+    fun observePinnedCacheCount(): Flow<Int> = chapterCacheStore.observePinnedCount()
+
+    fun startOfflineCache(
+        bookId: String,
+        bookTitle: String,
+        chapterIds: List<String>
+    ) {
+        val uniqueIds = chapterIds.filter { it.isNotBlank() }.distinct()
+        if (uniqueIds.isEmpty()) return
+        val myToken = offlineTaskToken.incrementAndGet()
+        offlineDownloadJob?.cancel()
+
+        fun publishState(state: OfflineDownloadState) {
+            if (offlineTaskToken.get() == myToken) {
+                _offlineDownload.value = state
+            }
+        }
+
+        offlineDownloadJob = persistenceScope.launch {
+            val total = uniqueIds.size
+            var completed = 0
+            var failed = 0
+            try {
+                val alreadyCached = chapterCacheStore.getCachedChapterIds(bookId)
+                val cachedTargets = uniqueIds.filter { it in alreadyCached }
+                if (cachedTargets.isNotEmpty()) {
+                    // 将已普通缓存/预加载的章节同步升级为 pinned = 1，防止后续被 250 章 LRU 淘汰
+                    chapterCacheStore.pinChapters(bookId, cachedTargets)
+                }
+                val pendingIds = uniqueIds.filter { it !in alreadyCached }
+                completed = total - pendingIds.size
+                if (pendingIds.isEmpty()) {
+                    publishState(
+                        OfflineDownloadState(
+                            bookId = bookId,
+                            bookTitle = bookTitle,
+                            total = total,
+                            completed = total,
+                            isRunning = false,
+                            statusMessage = "所选 $total 章已全部离线缓存"
+                        )
+                    )
+                    return@launch
+                }
+
+                publishState(
+                    OfflineDownloadState(
+                        bookId = bookId,
+                        bookTitle = bookTitle,
+                        total = total,
+                        completed = completed,
+                        failed = 0,
+                        isRunning = true,
+                        statusMessage = "正在离线缓存 $completed/$total 章..."
+                    )
+                )
+
+                val kind = SourceIds.kindOf(bookId)
+                val baseUrl = preferences.getBaseUrlFor(kind)
+                for (chapterId in pendingIds) {
+                    try {
+                        val stage1 = getChapterFirstPage(chapterId, forceRefresh = false)
+                        val full = if (stage1.remainingPageUrls.isEmpty()) {
+                            stage1.content
+                        } else {
+                            fetchChapterRemainingPages(
+                                chapterId = chapterId,
+                                activeBaseUrl = stage1.activeBaseUrl,
+                                baseContent = stage1.content,
+                                remainingPageUrls = stage1.remainingPageUrls,
+                                notifyChallenge = false,
+                                rethrowChallenge = true
+                            )
+                        }
+                        if (full.paragraphs.isNotEmpty() && full.isComplete) {
+                            val withBookMeta = full.copy(
+                                bookId = full.bookId ?: bookId,
+                                bookTitle = full.bookTitle ?: bookTitle
+                            )
+                            chapterCacheStore.saveChapter(
+                                baseUrl = stage1.activeBaseUrl.ifBlank { baseUrl },
+                                content = withBookMeta,
+                                pinned = true
+                            )
+                            completed++
+                        } else {
+                            failed++
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: SiteClient.ChallengeRequiredException) {
+                        notifyChallengeRequired(e.challengeUrl, e.host)
+                        publishState(
+                            OfflineDownloadState(
+                                bookId = bookId,
+                                bookTitle = bookTitle,
+                                total = total,
+                                completed = completed,
+                                failed = failed,
+                                isRunning = false,
+                                statusMessage = "需要人机验证，验证后可继续缓存（已存 $completed/$total 章）"
+                            )
+                        )
+                        return@launch
+                    } catch (_: Throwable) {
+                        failed++
+                    }
+
+                    publishState(
+                        OfflineDownloadState(
+                            bookId = bookId,
+                            bookTitle = bookTitle,
+                            total = total,
+                            completed = completed,
+                            failed = failed,
+                            isRunning = true,
+                            statusMessage = "正在离线缓存 $completed/$total 章..."
+                        )
+                    )
+                    delay(if (kind == SiteSourceKind.PRIMARY_BRANCH) 350L else 120L)
+                }
+
+                val summary = if (failed == 0) {
+                    "离线缓存完成：$completed/$total 章可无网阅读"
+                } else {
+                    "缓存结束：成功 $completed 章，跳过 $failed 章"
+                }
+                publishState(
+                    OfflineDownloadState(
+                        bookId = bookId,
+                        bookTitle = bookTitle,
+                        total = total,
+                        completed = completed,
+                        failed = failed,
+                        isRunning = false,
+                        statusMessage = summary
+                    )
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                publishState(
+                    OfflineDownloadState(
+                        bookId = bookId,
+                        bookTitle = bookTitle,
+                        total = total,
+                        completed = completed,
+                        failed = failed,
+                        isRunning = false,
+                        statusMessage = "已取消离线缓存（已存 $completed/$total 章）"
+                    )
+                )
+                throw e
+            }
+        }
+    }
+
+    fun cancelOfflineCache() {
+        offlineTaskToken.incrementAndGet()
+        offlineDownloadJob?.cancel()
+        offlineDownloadJob = null
+        val current = _offlineDownload.value
+        if (current != null && current.isRunning) {
+            _offlineDownload.value = current.copy(
+                isRunning = false,
+                statusMessage = "已取消离线缓存（已存 ${current.completed}/${current.total} 章）"
+            )
+        }
+    }
+
+    fun clearOfflineDownloadStatus() {
+        if (_offlineDownload.value?.isRunning != true) {
+            _offlineDownload.value = null
+        }
+    }
+
+    suspend fun exportBackupJson(): String = localBackupManager.exportJson()
+
+    suspend fun importBackupJson(rawJson: String): BackupImportSummary =
+        localBackupManager.importJson(rawJson)
+
     suspend fun createFavoriteFolder(rawName: String): Result<Long> {
         val cleanName = rawName.trim()
         if (cleanName.isEmpty()) {
@@ -1086,17 +1455,20 @@ class BookRepository(
         if (cleanName.length > 24) {
             return Result.failure(IllegalArgumentException("文件夹名称最多 24 个字"))
         }
-        if (favoriteFolderDao.findByNameIgnoreCase(cleanName) != null) {
-            return Result.failure(IllegalArgumentException("已存在同名文件夹"))
+        return db.withTransaction {
+            if (favoriteFolderDao.findByNameIgnoreCase(cleanName) != null) {
+                Result.failure(IllegalArgumentException("已存在同名文件夹"))
+            } else {
+                val id = favoriteFolderDao.insert(
+                    FavoriteFolderEntity(
+                        name = cleanName,
+                        sortOrder = 0,
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
+                Result.success(id)
+            }
         }
-        val id = favoriteFolderDao.insert(
-            FavoriteFolderEntity(
-                name = cleanName,
-                sortOrder = 0,
-                createdAt = System.currentTimeMillis()
-            )
-        )
-        return Result.success(id)
     }
 
     suspend fun renameFavoriteFolder(folderId: Long, rawName: String): Result<Unit> {
@@ -1121,6 +1493,7 @@ class BookRepository(
             favoriteAuthorDao.clearFolderId(folderId)
             favoriteFolderDao.deleteById(folderId)
         }
+        preferences.clearLastFavoriteFolderIfMatches(folderId)
     }
 
     suspend fun moveBookmarkToFolder(bookId: String, folderId: Long?) {
@@ -1140,11 +1513,11 @@ class BookRepository(
         val cleanAuthors = authorKeys.filter { it.isNotBlank() }.distinct()
         if (cleanBooks.isEmpty() && cleanAuthors.isEmpty()) return
         db.withTransaction {
-            if (cleanBooks.isNotEmpty()) {
-                bookmarkDao.updateFolderIds(cleanBooks, folderId)
+            cleanBooks.chunked(500).forEach { chunk ->
+                bookmarkDao.updateFolderIds(chunk, folderId)
             }
-            if (cleanAuthors.isNotEmpty()) {
-                favoriteAuthorDao.updateFolderIds(cleanAuthors, folderId)
+            cleanAuthors.chunked(500).forEach { chunk ->
+                favoriteAuthorDao.updateFolderIds(chunk, folderId)
             }
         }
     }
@@ -1157,11 +1530,11 @@ class BookRepository(
         val cleanAuthors = authorKeys.filter { it.isNotBlank() }.distinct()
         if (cleanBooks.isEmpty() && cleanAuthors.isEmpty()) return
         db.withTransaction {
-            if (cleanBooks.isNotEmpty()) {
-                bookmarkDao.deleteByBookIds(cleanBooks)
+            cleanBooks.chunked(500).forEach { chunk ->
+                bookmarkDao.deleteByBookIds(chunk)
             }
-            if (cleanAuthors.isNotEmpty()) {
-                favoriteAuthorDao.deleteByKeys(cleanAuthors)
+            cleanAuthors.chunked(500).forEach { chunk ->
+                favoriteAuthorDao.deleteByKeys(chunk)
             }
         }
     }
@@ -1218,15 +1591,53 @@ class BookRepository(
         chapterBookmarkDao.delete(bookId, chapterId)
     }
 
-    suspend fun deleteHistory(bookId: String) = historyDao.deleteByBookId(bookId)
+    suspend fun deleteHistory(bookId: String): List<ReadChapterEntity> {
+        return db.withTransaction {
+            val savedReads = readChapterDao.getForBook(bookId)
+            historyDao.deleteByBookId(bookId)
+            readChapterDao.deleteForBook(bookId)
+            savedReads
+        }
+    }
+
+    suspend fun restoreHistory(
+        entity: ReadingHistoryEntity,
+        readChapters: List<ReadChapterEntity> = emptyList()
+    ) {
+        db.withTransaction {
+            historyDao.upsert(entity)
+            if (readChapters.isNotEmpty()) {
+                readChapterDao.upsertAll(readChapters)
+            }
+        }
+    }
+
+    suspend fun restoreBookmark(entity: BookmarkEntity) {
+        db.withTransaction {
+            val validFolderId = entity.folderId?.takeIf { favoriteFolderDao.getById(it) != null }
+            bookmarkDao.upsert(entity.copy(folderId = validFolderId))
+        }
+    }
+
+    suspend fun restoreFavoriteAuthor(entity: FavoriteAuthorEntity) {
+        db.withTransaction {
+            val validFolderId = entity.folderId?.takeIf { favoriteFolderDao.getById(it) != null }
+            favoriteAuthorDao.upsert(entity.copy(folderId = validFolderId))
+        }
+    }
 
     suspend fun clearHistory() {
-        historyDao.clearAll()
-        readChapterDao.clearAll()
+        db.withTransaction {
+            historyDao.clearAll()
+            readChapterDao.clearAll()
+        }
+        introIndexStore.clear()
     }
 
     suspend fun clearChapterCache() {
+        cancelOfflineCache()
         chapterCacheStore.clearAll()
+        introIndexStore.clear()
         synchronized(catalogCacheLock) {
             bookCatalogCache.clear()
         }

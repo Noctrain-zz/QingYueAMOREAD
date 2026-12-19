@@ -43,11 +43,14 @@ class AppDatabaseMigrationTest {
         assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
         assertEquals(4, AppDatabase.MIGRATION_4_5.startVersion)
         assertEquals(5, AppDatabase.MIGRATION_4_5.endVersion)
+        assertEquals(5, AppDatabase.MIGRATION_5_6.startVersion)
+        assertEquals(6, AppDatabase.MIGRATION_5_6.endVersion)
 
         AppDatabase.MIGRATION_1_2.migrate(db)
         AppDatabase.MIGRATION_2_3.migrate(db)
         AppDatabase.MIGRATION_3_4.migrate(db)
         AppDatabase.MIGRATION_4_5.migrate(db)
+        AppDatabase.MIGRATION_5_6.migrate(db)
 
         val joined = sqlStatements.joinToString("\n")
         assertTrue(joined.contains("CREATE TABLE IF NOT EXISTS `favorite_authors`"))
@@ -86,19 +89,26 @@ class AppDatabaseMigrationTest {
                     it.contains("ON `favorite_authors` (`folderId`)")
             }
         )
+        assertTrue(joined.contains("ALTER TABLE `chapter_cache` ADD COLUMN `pinned` INTEGER NOT NULL DEFAULT 0"))
+        assertTrue(
+            sqlStatements.any {
+                it.contains("CREATE INDEX IF NOT EXISTS `index_chapter_cache_bookId`") &&
+                    it.contains("ON `chapter_cache` (`bookId`)")
+            }
+        )
     }
 
     @Test
-    fun exportedRoomSchemaV5_containsAllTablesAndExpectedIndexes() {
+    fun exportedRoomSchemaV6_containsAllTablesAndExpectedIndexes() {
         val candidates = listOf(
-            File("schemas/com.qingyue.reader.data.local.AppDatabase/5.json"),
-            File("app/schemas/com.qingyue.reader.data.local.AppDatabase/5.json")
+            File("schemas/com.qingyue.reader.data.local.AppDatabase/6.json"),
+            File("app/schemas/com.qingyue.reader.data.local.AppDatabase/6.json")
         )
         val schemaFile = candidates.firstOrNull { it.isFile }
-        assertTrue("Expected exported Room schema v5 JSON to exist", schemaFile != null)
+        assertTrue("Expected exported Room schema v6 JSON to exist", schemaFile != null)
 
         val schemaText = schemaFile!!.readText()
-        assertTrue(schemaText.contains("\"version\": 5"))
+        assertTrue(schemaText.contains("\"version\": 6"))
         listOf(
             "reading_history",
             "bookmarks",
@@ -108,10 +118,12 @@ class AppDatabaseMigrationTest {
             "chapter_bookmarks",
             "favorite_folders"
         ).forEach { tableName ->
-            assertTrue("Missing table $tableName in schema v5", schemaText.contains("\"tableName\": \"$tableName\""))
+            assertTrue("Missing table $tableName in schema v6", schemaText.contains("\"tableName\": \"$tableName\""))
         }
+        assertTrue(schemaText.contains("\"columnName\": \"pinned\""))
         assertTrue(schemaText.contains("\"name\": \"index_reading_history_lastReadAt\""))
         assertTrue(schemaText.contains("\"name\": \"index_chapter_cache_cachedAt\""))
+        assertTrue(schemaText.contains("\"name\": \"index_chapter_cache_bookId\""))
         assertTrue(schemaText.contains("\"name\": \"index_favorite_folders_order\""))
         assertTrue(schemaText.contains("\"name\": \"index_bookmarks_folderId\""))
         assertTrue(schemaText.contains("\"name\": \"index_favorite_authors_folderId\""))

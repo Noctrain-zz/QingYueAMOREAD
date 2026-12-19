@@ -27,12 +27,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,7 +73,9 @@ internal fun BookDetailTopBar(
     title: String?,
     hasDetail: Boolean,
     isBookmarked: Boolean,
+    isRefreshing: Boolean,
     onBack: () -> Unit,
+    onRefresh: () -> Unit,
     onToggleBookmark: () -> Unit
 ) {
     val colors = LocalAppleColors.current
@@ -101,6 +106,24 @@ internal fun BookDetailTopBar(
                 .padding(horizontal = 8.dp)
         )
         if (hasDetail) {
+            IconButton(
+                onClick = onRefresh,
+                enabled = !isRefreshing
+            ) {
+                if (isRefreshing) {
+                    CircularProgressIndicator(
+                        color = colors.accentBlue,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "刷新目录",
+                        tint = colors.accentBlue
+                    )
+                }
+            }
             IconButton(onClick = onToggleBookmark) {
                 Icon(
                     imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
@@ -158,15 +181,17 @@ internal fun BookDetailJumpDialog(
             }
         },
         confirmButton = {
+            val parsedJump = jumpInput.toIntOrNull()
+            val canJump = parsedJump != null && parsedJump > 0
             TextButton(
+                enabled = canJump,
                 onClick = {
-                    val num = jumpInput.toIntOrNull()
-                    if (num != null && num > 0) {
-                        onConfirmJump(num)
+                    if (parsedJump != null && parsedJump > 0) {
+                        onConfirmJump(parsedJump)
                     }
                 }
             ) {
-                Text("跳转", color = colors.accent)
+                Text("跳转", color = if (canJump) colors.accent else colors.tertiaryText)
             }
         },
         dismissButton = {
@@ -429,6 +454,9 @@ internal fun BookDetailCatalogHeaderRow(
     totalPages: Int,
     displayedCount: Int,
     reverseOrder: Boolean,
+    isCachingOffline: Boolean,
+    showCatalogActions: Boolean = true,
+    onCacheCurrentPage: () -> Unit,
     onShowJumpDialog: () -> Unit,
     onToggleReverse: () -> Unit
 ) {
@@ -436,39 +464,88 @@ internal fun BookDetailCatalogHeaderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 6.dp),
+            .padding(start = 20.dp, end = 16.dp, top = 8.dp, bottom = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = if (isMultiPage) "目录 · 共${totalPages}页" else "目录 ($displayedCount)",
             color = colors.primaryText,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.SemiBold
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (totalPages >= 3) {
-                TextButton(onClick = onShowJumpDialog) {
+        if (showCatalogActions) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (displayedCount > 0) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onCacheCurrentPage)
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = if (isCachingOffline) colors.accent else colors.accentBlue,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text(
+                            text = if (isCachingOffline) "停止" else "缓存本页",
+                            color = if (isCachingOffline) colors.accent else colors.accentBlue,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                if (totalPages >= 3) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onShowJumpDialog)
+                            .padding(horizontal = 6.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "跳章",
+                            color = colors.accentBlue,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggleReverse)
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapVert,
+                        contentDescription = null,
+                        tint = colors.accentBlue,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
                     Text(
-                        text = "跳章",
+                        text = if (reverseOrder) "倒序" else "正序",
                         color = colors.accentBlue,
-                        fontSize = 14.sp
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
-            }
-            TextButton(onClick = onToggleReverse) {
-                Icon(
-                    imageVector = Icons.Rounded.SwapVert,
-                    contentDescription = null,
-                    tint = colors.accentBlue,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = if (reverseOrder) "倒序" else "正序",
-                    color = colors.accentBlue,
-                    fontSize = 14.sp
-                )
             }
         }
     }
@@ -528,6 +605,7 @@ internal fun BookDetailChapterRow(
     hasBottomPager: Boolean,
     isLastRead: Boolean,
     isRead: Boolean,
+    isCached: Boolean,
     isStarred: Boolean,
     starColor: Color,
     onOpenChapter: () -> Unit,
@@ -569,6 +647,14 @@ internal fun BookDetailChapterRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (isCached) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "已缓存",
+                        color = colors.accentBlue.copy(alpha = 0.78f),
+                        fontSize = 10.sp
+                    )
+                }
                 when {
                     isLastRead -> {
                         Spacer(modifier = Modifier.width(6.dp))

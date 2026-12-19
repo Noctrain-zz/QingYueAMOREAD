@@ -154,4 +154,42 @@ class ReaderCatalogTrackerTest {
         assertEquals("https://m.example.com/list/9407_276_10.html", tracker.pageUrlFor(10))
         assertEquals("https://m.example.com/list/9407_276_4.html", tracker.pageUrlFor(4))
     }
+
+    @Test
+    fun adjacentChapterId_andUpcomingContiguous_neverJumpAcrossUnloadedGapPages() {
+        val tracker = ReaderCatalogTracker()
+            .withPage(page = 1, pageChapters = pageItems(1, 20), reportedTotalPages = 10, nextPageUrl = "/p2")
+            .withPage(page = 2, pageChapters = pageItems(21, 20), reportedTotalPages = 10, nextPageUrl = "/p3")
+            .withPage(page = 5, pageChapters = pageItems(81, 20), reportedTotalPages = 10, nextPageUrl = "/p6")
+
+        // Same page and contiguous neighbor page work
+        assertEquals("ch_21", tracker.adjacentChapterId("ch_20", +1))
+        assertEquals("ch_20", tracker.adjacentChapterId("ch_21", -1))
+
+        // Gap between page 2 (ch_40) and page 5 (ch_81): MUST return null instead of jumping 40 chapters
+        assertEquals(null, tracker.adjacentChapterId("ch_40", +1))
+        assertEquals(null, tracker.adjacentChapterId("ch_81", -1))
+
+        // Upcoming contiguous chapters from ch_38 stops at ch_40 (does not pull ch_81)
+        assertEquals(
+            listOf("ch_38", "ch_39", "ch_40"),
+            tracker.upcomingContiguousChapterIds("ch_38", limit = 20)
+        )
+    }
+
+    @Test
+    fun withPage_deduplicatesDuplicateChapterIds() {
+        val dupItems = listOf(
+            ChapterItem("ch_1", "第一章"),
+            ChapterItem("ch_1", "第一章（重复）"),
+            ChapterItem("ch_2", "第二章")
+        )
+        val tracker = ReaderCatalogTracker().withPage(
+            page = 1,
+            pageChapters = dupItems,
+            reportedTotalPages = 1,
+            nextPageUrl = null
+        )
+        assertEquals(listOf("ch_1", "ch_2"), tracker.chaptersForPage(1).map { it.chapterId })
+    }
 }

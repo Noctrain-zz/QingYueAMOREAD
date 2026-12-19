@@ -9,8 +9,10 @@ import com.qingyue.reader.data.model.ChapterContent
 import com.qingyue.reader.data.model.ChapterItem
 import com.qingyue.reader.data.model.ChapterLoadResult
 import com.qingyue.reader.data.model.ChapterParagraph
+import com.qingyue.reader.data.model.ParagraphToken
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.repository.BookRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -45,6 +47,14 @@ sealed interface ReaderRow {
     ) : ReaderRow
 }
 
+/** LazyColumn 稳定 key；同时用于数据变更时按锚点行精确保持阅读位置。 */
+internal val ReaderRow.stableKey: String
+    get() = when (this) {
+        is ReaderRow.ChapterHeader -> "h_$chapterId"
+        is ReaderRow.ParagraphRow -> "p_${chapterId}_$paragraphIndex"
+        is ReaderRow.ChapterEndDivider -> "d_$chapterId"
+    }
+
 data class ReaderProgressSnapshot(
     val chapter: ChapterContent,
     val chapterIndex: Int,
@@ -52,11 +62,6 @@ data class ReaderProgressSnapshot(
     val scrollItemIndex: Int,
     val scrollItemOffset: Int,
     val progressPercent: Float
-)
-
-data class TrimCompensationEvent(
-    val id: Long,
-    val removedRowCount: Int
 )
 
 data class ReaderUiState(
@@ -68,18 +73,20 @@ data class ReaderUiState(
     val isLoadingSubPages: Boolean = false,
     val isAppendingNext: Boolean = false,
     val appendNextError: String? = null,
+    val appendNextIsChallengeError: Boolean = false,
     val errorMessage: String? = null,
     val isChallengeError: Boolean = false,
     val lastFailedChapterId: String = "",
     val isLoadingCatalogMore: Boolean = false,
     val isLoadingAllCatalog: Boolean = false,
     val isLoadingCatalogPage: Boolean = false,
+    val catalogPageError: String? = null,
+    val isCheckingUpdates: Boolean = false,
     val selectedCatalogPage: Int = 1,
     val isCatalogReversed: Boolean = false,
     val tocScrollTarget: Pair<Long, Int>? = null,
     val pendingRestoreOffset: Pair<Int, Int>? = null,
     val scrollResetSignal: Int = 0,
-    val trimEvent: TrimCompensationEvent? = null,
     val toastMessage: String? = null
 ) {
     val catalogChapters: List<ChapterItem>
@@ -290,7 +297,6 @@ class ReaderViewModel internal constructor(
     private var chaseJob: Job? = null
     private var appendJob: Job? = null
     private var prefetchJob: Job? = null
-    private var trimSeq: Long = 0L
     private var tocScrollSeq: Long = 0L
 
     @Volatile
@@ -331,6 +337,16 @@ class ReaderViewModel internal constructor(
             if (targetId.isNotBlank()) {
                 openChapterFresh(targetId, restoreOffset = false, forceRefresh = false)
             }
+            return
+        }
+        // 子分页因人机验证缺页或追加下一章失败时，验证通过后自动恢复
+        val incomplete = state.loadedChapters.firstOrNull { !it.isComplete }
+        if (incomplete != null && state.loadedChapters.size == 1) {
+            openChapterFresh(incomplete.chapterId, restoreOffset = false, forceRefresh = true)
+            return
+        }
+        if (state.appendNextError != null) {
+            _uiState.update { it.copy(appendNextError = null, appendNextIsChallengeError = false) }
         }
     }
 
@@ -349,42 +365,56 @@ class ReaderViewModel internal constructor(
         _uiState.update {
             it.copy(
                 appendNextError = null,
+                appendNextIsChallengeError = false,
                 errorMessage = null,
                 isChallengeError = false,
                 isAppendingNext = false,
+                pendingRestoreOffset = null,
                 lastFailedChapterId = targetChapterId
             )
         }
 
         if (!forceRefresh) {
             val inMemory = _uiState.value.loadedChapters.firstOrNull {
-                it.chapterId == targetChapterId && it.paragraphs.isNotEmpty()
+                it.chapterId == targetChapterId && it.paragraphs.isNotEmpty() && it.isComplete
             } ?: dataSource.getCachedChapterInMemory(targetChapterId)
 
-            if (inMemory != null && inMemory.paragraphs.isNotEmpty()) {
+            if (inMemory != null && inMemory.paragraphs.isNotEmpty() && inMemory.isComplete) {
                 markChapterRead(inMemory.chapterId)
-                _uiState.update {
-                    it.copy(
-                        loadedChapters = listOf(inMemory),
-                        isLoadingInitial = false,
-                        isRefreshingChapter = false,
-                        isLoadingSubPages = false
-                    )
-                }
-                chapterLoadJob = vmScope.launch {
-                    val saved = if (restoreOffset) dataSource.getHistoryForBook(bookId) else null
-                    val restorePair = if (saved != null && saved.lastChapterId == targetChapterId) {
-                        saved.scrollItemIndex.coerceAtLeast(0) to saved.scrollItemOffset
-                    } else {
-                        null
-                    }
+                if (!restoreOffset) {
                     _uiState.update { state ->
                         state.copy(
-                            pendingRestoreOffset = restorePair,
-                            scrollResetSignal = if (restorePair == null) state.scrollResetSignal + 1 else state.scrollResetSignal
+                            loadedChapters = listOf(inMemory),
+                            isLoadingInitial = false,
+                            isRefreshingChapter = false,
+                            isLoadingSubPages = false,
+                            pendingRestoreOffset = null,
+                            scrollResetSignal = state.scrollResetSignal + 1
                         )
                     }
-                    ensureBookDetailAndChaseAsync(targetChapterId, saved?.chapterIndex)
+                    chapterLoadJob = vmScope.launch {
+                        ensureBookDetailAndChaseAsync(targetChapterId, null)
+                    }
+                } else {
+                    chapterLoadJob = vmScope.launch {
+                        val saved = dataSource.getHistoryForBook(bookId)
+                        val restorePair = if (saved != null && saved.lastChapterId == targetChapterId) {
+                            saved.scrollItemIndex.coerceAtLeast(0) to saved.scrollItemOffset
+                        } else {
+                            null
+                        }
+                        _uiState.update { state ->
+                            state.copy(
+                                loadedChapters = listOf(inMemory),
+                                isLoadingInitial = false,
+                                isRefreshingChapter = false,
+                                isLoadingSubPages = false,
+                                pendingRestoreOffset = restorePair,
+                                scrollResetSignal = if (restorePair == null) state.scrollResetSignal + 1 else state.scrollResetSignal
+                            )
+                        }
+                        ensureBookDetailAndChaseAsync(targetChapterId, saved?.chapterIndex)
+                    }
                 }
                 return
             }
@@ -412,20 +442,22 @@ class ReaderViewModel internal constructor(
             }
 
             stage1Result.onSuccess { stage1 ->
+                val hasRemainingSubPages = stage1.remainingPageUrls.isNotEmpty()
                 markChapterRead(stage1.content.chapterId)
                 _uiState.update { state ->
                     state.copy(
                         loadedChapters = listOf(stage1.content),
                         isLoadingInitial = false,
                         isRefreshingChapter = false,
+                        // 与 Stage 1 原子写入 isLoadingSubPages，避免一帧空窗导致提前消费偏移或追加下一章
+                        isLoadingSubPages = hasRemainingSubPages,
                         scrollResetSignal = if (restorePair == null) state.scrollResetSignal + 1 else state.scrollResetSignal,
-                        toastMessage = if (forceRefresh && stage1.remainingPageUrls.isEmpty()) "已重新加载本章" else state.toastMessage
+                        toastMessage = if (forceRefresh && !hasRemainingSubPages) "已重新加载本章" else state.toastMessage
                     )
                 }
                 ensureBookDetailAndChaseAsync(targetChapterId, saved?.chapterIndex)
 
-                if (stage1.remainingPageUrls.isNotEmpty()) {
-                    _uiState.update { it.copy(isLoadingSubPages = true) }
+                if (hasRemainingSubPages) {
                     runCatching {
                         dataSource.fetchChapterRemainingPages(
                             chapterId = targetChapterId,
@@ -434,18 +466,31 @@ class ReaderViewModel internal constructor(
                             remainingPageUrls = stage1.remainingPageUrls
                         )
                     }.onSuccess { fullChapter ->
+                        val displayChapter = withMissingSubPageNotice(fullChapter)
                         _uiState.update { state ->
                             state.copy(
                                 loadedChapters = state.loadedChapters.map { ch ->
-                                    if (ch.chapterId == fullChapter.chapterId) fullChapter else ch
+                                    if (ch.chapterId == displayChapter.chapterId) displayChapter else ch
                                 },
-                                toastMessage = if (forceRefresh) "已重新加载本章" else state.toastMessage
+                                toastMessage = when {
+                                    !fullChapter.isComplete -> "本章有 ${fullChapter.missingSubPages} 页加载失败，可点顶栏刷新重试"
+                                    forceRefresh -> "已重新加载本章"
+                                    else -> state.toastMessage
+                                }
                             )
+                        }
+                    }.onFailure { err ->
+                        // 切章取消时 runCatching 会吞掉 CancellationException，必须重抛，
+                        // 否则会弹出「…was cancelled」提示并把新章节的 isLoadingSubPages 错误置为 false
+                        if (err is CancellationException) throw err
+                        _uiState.update { state ->
+                            state.copy(toastMessage = err.message ?: "本章后续分页加载失败，可点顶栏刷新重试")
                         }
                     }
                     _uiState.update { it.copy(isLoadingSubPages = false) }
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.update {
                     it.copy(
                         isLoadingInitial = false,
@@ -477,20 +522,15 @@ class ReaderViewModel internal constructor(
         _uiState.update { it.copy(toastMessage = null) }
     }
 
-    fun consumeTrimEvent(eventId: Long) {
-        _uiState.update { state ->
-            if (state.trimEvent?.id == eventId) state.copy(trimEvent = null) else state
-        }
-    }
-
     fun consumeTocScrollTarget(seqId: Long) {
         _uiState.update { state ->
             if (state.tocScrollTarget?.first == seqId) state.copy(tocScrollTarget = null) else state
         }
     }
 
-    fun retryAppendNext() {
-        _uiState.update { it.copy(appendNextError = null) }
+    fun retryAppendNext(activeChapterId: String? = null) {
+        _uiState.update { it.copy(appendNextError = null, appendNextIsChallengeError = false) }
+        appendNextChapter(activeChapterId)
     }
 
     fun syncTocSelectionOnOpen(activeChapterId: String?) {
@@ -527,6 +567,7 @@ class ReaderViewModel internal constructor(
                 it.copy(
                     selectedCatalogPage = safePage,
                     isLoadingCatalogPage = false,
+                    catalogPageError = null,
                     tocScrollTarget = scrollTarget
                 )
             }
@@ -538,7 +579,8 @@ class ReaderViewModel internal constructor(
             _uiState.update {
                 it.copy(
                     selectedCatalogPage = safePage,
-                    isLoadingCatalogPage = true
+                    isLoadingCatalogPage = true,
+                    catalogPageError = null
                 )
             }
             val tracker = _uiState.value.catalogTracker
@@ -564,14 +606,18 @@ class ReaderViewModel internal constructor(
                         catalogTracker = updatedTracker,
                         selectedCatalogPage = safePage,
                         isLoadingCatalogPage = false,
+                        catalogPageError = null,
                         tocScrollTarget = scrollTarget
                     )
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message ?: "目录第 $safePage 页加载失败"
                 _uiState.update {
                     it.copy(
                         isLoadingCatalogPage = false,
-                        toastMessage = err.message ?: "目录第 $safePage 页加载失败"
+                        catalogPageError = msg,
+                        toastMessage = msg
                     )
                 }
             }
@@ -788,80 +834,193 @@ class ReaderViewModel internal constructor(
     }
 
     fun checkForUpdates() {
+        if (_uiState.value.isCheckingUpdates) return
+        val oldTracker = _uiState.value.catalogTracker
+        val oldTotalPages = oldTracker.totalPages
+        val hadOldTailLoaded = oldTracker.loadedPages.containsKey(oldTotalPages)
+        val oldTailChapterId = if (hadOldTailLoaded) {
+            oldTracker.loadedPages[oldTotalPages]?.lastOrNull()?.chapterId
+        } else {
+            null
+        }
+
         vmScope.launch {
-            runCatching { dataSource.getBookDetail(bookId, 1, forceRefresh = true) }
-                .onSuccess { d ->
-                    _uiState.update { state ->
-                        val updatedTracker = state.catalogTracker.withPage(
-                            page = d.currentPage,
-                            pageChapters = d.chapters,
-                            reportedTotalPages = d.totalPages,
-                            nextPageUrl = d.nextPageUrl,
-                            reportedPageUrls = d.pageUrls
-                        )
-                        state.copy(
-                            bookDetail = d,
-                            catalogTracker = updatedTracker,
-                            toastMessage = "已刷新目录"
+            _uiState.update { it.copy(isCheckingUpdates = true) }
+            runCatching {
+                val page1 = dataSource.getBookDetail(bookId, 1, forceRefresh = true)
+                val refreshedPages = linkedMapOf<Int, BookDetail>()
+                refreshedPages[page1.currentPage.coerceAtLeast(1)] = page1
+
+                var tempTracker = ReaderCatalogTracker().withPage(
+                    page = page1.currentPage,
+                    pageChapters = page1.chapters,
+                    reportedTotalPages = page1.totalPages,
+                    nextPageUrl = page1.nextPageUrl,
+                    reportedPageUrls = page1.pageUrls
+                )
+                val newTotalPages = tempTracker.totalPages
+                val tailPagesToRefresh = linkedSetOf<Int>()
+                if (newTotalPages > 1) {
+                    if (oldTotalPages in 2..newTotalPages) {
+                        tailPagesToRefresh.add(oldTotalPages)
+                    }
+                    tailPagesToRefresh.add(newTotalPages)
+                }
+
+                // 强制刷新原末页与最新末页，确保多页长篇可以及时发现新章节
+                tailPagesToRefresh.sorted().forEach { targetPage ->
+                    val explicitUrl = tempTracker.pageUrlFor(targetPage) ?: oldTracker.pageUrlFor(targetPage)
+                    val refreshed = dataSource.getBookDetail(
+                        bookId = bookId,
+                        page = targetPage,
+                        explicitUrl = explicitUrl,
+                        forceRefresh = true
+                    )
+                    refreshedPages[targetPage] = refreshed
+                    tempTracker = tempTracker.withPage(
+                        page = targetPage,
+                        pageChapters = refreshed.chapters,
+                        reportedTotalPages = refreshed.totalPages,
+                        nextPageUrl = refreshed.nextPageUrl,
+                        reportedPageUrls = refreshed.pageUrls
+                    )
+                }
+
+                Triple(page1, refreshedPages, tempTracker.totalPages)
+            }.onSuccess { (page1, refreshedPages, newTotalPages) ->
+                val newTailChapterId = refreshedPages[newTotalPages]?.chapters?.lastOrNull()?.chapterId
+                    ?: page1.chapters.lastOrNull()?.chapterId
+                val hasNewChapters = newTotalPages > oldTotalPages ||
+                    (hadOldTailLoaded && newTailChapterId != null && newTailChapterId != oldTailChapterId)
+                _uiState.update { state ->
+                    var merged = state.catalogTracker
+                    refreshedPages.entries.sortedBy { it.key }.forEach { (p, detail) ->
+                        merged = merged.withPage(
+                            page = p,
+                            pageChapters = detail.chapters,
+                            reportedTotalPages = maxOf(detail.totalPages, newTotalPages),
+                            nextPageUrl = detail.nextPageUrl,
+                            reportedPageUrls = detail.pageUrls
                         )
                     }
+                    state.copy(
+                        bookDetail = page1,
+                        catalogTracker = merged,
+                        isCheckingUpdates = false,
+                        appendNextError = if (hasNewChapters) null else state.appendNextError,
+                        toastMessage = if (hasNewChapters) "发现新章节，继续下滑即可阅读" else "已是最新目录"
+                    )
                 }
-                .onFailure { err ->
-                    _uiState.update { it.copy(toastMessage = err.message ?: "检查更新失败") }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _uiState.update {
+                    it.copy(
+                        isCheckingUpdates = false,
+                        toastMessage = err.message ?: "检查更新失败"
+                    )
                 }
+            }
         }
     }
 
     fun appendNextChapter(activeChapterId: String?) {
         val state = _uiState.value
-        if (state.isLoadingInitial || state.isAppendingNext || state.appendNextError != null) return
+        // 首章或上一批续章仍在拉取后续分页时不追加下一章：否则分页内容会插入到读者当前位置上方并引起跳动
+        if (state.isLoadingInitial || state.isLoadingSubPages || state.isAppendingNext || state.appendNextError != null) return
         val tail = state.loadedChapters.lastOrNull() ?: return
-        val nextId = resolveNextChapterId(tail, state.catalogTracker.chapters) ?: return
+        val nextId = resolveNextChapterId(tail, state.catalogTracker) ?: return
         if (state.loadedChapters.any { it.chapterId == nextId }) return
 
+        appendJob?.cancel()
         appendJob = vmScope.launch {
-            _uiState.update { it.copy(isAppendingNext = true, appendNextError = null) }
-            runCatching { dataSource.getChapterContent(nextId) }
-                .onSuccess { nextContent ->
-                    _uiState.update { cur ->
-                        if (cur.loadedChapters.any { it.chapterId == nextContent.chapterId }) {
-                            return@update cur.copy(isAppendingNext = false)
+            _uiState.update {
+                it.copy(
+                    isAppendingNext = true,
+                    appendNextError = null,
+                    appendNextIsChallengeError = false
+                )
+            }
+            val stage1Result = runCatching { dataSource.getChapterFirstPage(nextId) }
+            stage1Result.onSuccess { stage1 ->
+                val hasRemainingSubPages = stage1.remainingPageUrls.isNotEmpty()
+                _uiState.update { cur ->
+                    if (cur.loadedChapters.any { it.chapterId == stage1.content.chapterId }) {
+                        return@update cur.copy(isAppendingNext = false)
+                    }
+                    var updatedChapters = cur.loadedChapters + stage1.content
+                    while (updatedChapters.size > MAX_LOADED_CHAPTERS) {
+                        val head = updatedChapters.first()
+                        val secondId = updatedChapters.getOrNull(1)?.chapterId
+                        if (head.chapterId != activeChapterId && secondId != activeChapterId) {
+                            // 阅读位置由 ReaderScreen 按锚点行 key 重新定位，不再用行数差值二次补偿
+                            updatedChapters = updatedChapters.drop(1)
+                        } else {
+                            break
                         }
-                        var updatedChapters = cur.loadedChapters + nextContent
-                        var trimEvent: TrimCompensationEvent? = cur.trimEvent
-                        if (updatedChapters.size > MAX_LOADED_CHAPTERS) {
-                            val head = updatedChapters.first()
-                            val secondId = updatedChapters.getOrNull(1)?.chapterId
-                            if (head.chapterId != activeChapterId && secondId != activeChapterId) {
-                                val removedRows = 1 + head.paragraphs.size + 1
-                                updatedChapters = updatedChapters.drop(1)
-                                trimEvent = TrimCompensationEvent(++trimSeq, removedRows)
+                    }
+                    cur.copy(
+                        loadedChapters = updatedChapters,
+                        isAppendingNext = false,
+                        isLoadingSubPages = hasRemainingSubPages,
+                        appendNextError = null,
+                        appendNextIsChallengeError = false
+                    )
+                }
+
+                if (hasRemainingSubPages) {
+                    try {
+                        runCatching {
+                            dataSource.fetchChapterRemainingPages(
+                                chapterId = nextId,
+                                activeBaseUrl = stage1.activeBaseUrl,
+                                baseContent = stage1.content,
+                                remainingPageUrls = stage1.remainingPageUrls
+                            )
+                        }.onSuccess { fullChapter ->
+                            val displayChapter = withMissingSubPageNotice(fullChapter)
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    loadedChapters = cur.loadedChapters.map { ch ->
+                                        if (ch.chapterId == displayChapter.chapterId) displayChapter else ch
+                                    },
+                                    toastMessage = if (!fullChapter.isComplete) {
+                                        "本章有 ${fullChapter.missingSubPages} 页加载失败，可点顶栏刷新重试"
+                                    } else {
+                                        cur.toastMessage
+                                    }
+                                )
+                            }
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            _uiState.update { cur ->
+                                cur.copy(toastMessage = err.message ?: "下一章后续分页加载失败，可点顶栏刷新重试")
                             }
                         }
-                        cur.copy(
-                            loadedChapters = updatedChapters,
-                            isAppendingNext = false,
-                            trimEvent = trimEvent
-                        )
+                    } finally {
+                        _uiState.update { it.copy(isLoadingSubPages = false) }
                     }
                 }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            isAppendingNext = false,
-                            appendNextError = err.message ?: "下一章加载失败"
-                        )
-                    }
+            }.onFailure { err ->
+                // 被 openChapterFresh 取消时不得写入 appendNextError，否则后续章节会被卡住直到手动重试
+                if (err is CancellationException) throw err
+                _uiState.update {
+                    it.copy(
+                        isAppendingNext = false,
+                        appendNextIsChallengeError = err is SiteClient.ChallengeRequiredException ||
+                            err.message?.contains("人机验证") == true,
+                        appendNextError = err.message ?: "下一章加载失败"
+                    )
                 }
+            }
         }
     }
 
     fun scheduleAdjacentPrefetch(activeChapterId: String?, prevChapterId: String?, nextChapterId: String?) {
         val state = _uiState.value
-        if (state.isLoadingInitial || state.isLoadingSubPages || activeChapterId == null) return
+        if (state.isLoadingInitial || state.isLoadingSubPages || state.isAppendingNext || activeChapterId == null) return
         prefetchJob?.cancel()
         prefetchJob = vmScope.launch {
-            delay(450L)
+            delay(900L)
             nextChapterId?.let { runCatching { dataSource.prefetchChapter(it) } }
             prevChapterId?.let { runCatching { dataSource.prefetchChapter(it) } }
         }
@@ -971,6 +1130,27 @@ class ReaderViewModel internal constructor(
 
     companion object {
         private const val MAX_LOADED_CHAPTERS = 6
+
+        /** 分页重试后仍不完整时，在章末追加醒目提示段落，避免读者无感知地跳过缺失内容。 */
+        internal fun withMissingSubPageNotice(content: ChapterContent): ChapterContent {
+            if (content.isComplete) return content
+            val notice = ChapterParagraph(
+                listOf(
+                    ParagraphToken.Text(
+                        "（本章有 ${content.missingSubPages} 页内容加载失败，请点击屏幕呼出菜单后使用顶栏「刷新本章」重试）"
+                    )
+                )
+            )
+            return content.copy(paragraphs = content.paragraphs + notice)
+        }
+
+        fun resolveNextChapterId(current: ChapterContent, tracker: ReaderCatalogTracker): String? {
+            return tracker.adjacentChapterId(current.chapterId, +1) ?: current.nextChapterId
+        }
+
+        fun resolvePrevChapterId(current: ChapterContent, tracker: ReaderCatalogTracker): String? {
+            return tracker.adjacentChapterId(current.chapterId, -1) ?: current.prevChapterId
+        }
 
         fun resolveNextChapterId(current: ChapterContent, catalog: List<ChapterItem>): String? {
             val idx = catalog.indexOfFirst { it.chapterId == current.chapterId }

@@ -3,12 +3,14 @@ package com.qingyue.reader.ui.screens.browse
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.qingyue.reader.data.local.BrowseMemoryState
 import com.qingyue.reader.data.model.BookSummary
 import com.qingyue.reader.data.model.RankItem
 import com.qingyue.reader.data.model.SiteCatalog
 import com.qingyue.reader.data.model.SiteSourceKind
 import com.qingyue.reader.data.remote.SiteClient
 import com.qingyue.reader.data.repository.BookRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -105,8 +107,26 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
     private val _uiState = MutableStateFlow(BrowseUiState())
     val uiState: StateFlow<BrowseUiState> = _uiState.asStateFlow()
 
+    private var syncJob: Job? = null
     private var libraryJob: Job? = null
     private var rankJob: Job? = null
+
+    private fun persistBrowseMemory() {
+        val state = _uiState.value
+        val kind = state.activeSourceKind
+        val snapshot = BrowseMemoryState(
+            selectedSegment = state.selectedSegment,
+            categoryId = state.selectedCategoryId,
+            order = state.selectedOrder,
+            finishedOnly = state.finishedOnly,
+            libraryPage = state.currentPage.coerceAtLeast(1),
+            rankKindIndex = state.selectedRankKindIndex.coerceAtLeast(0),
+            rankPage = state.rankCurrentPage.coerceAtLeast(1)
+        )
+        viewModelScope.launch {
+            runCatching { repository.preferences.saveBrowseMemory(kind, snapshot) }
+        }
+    }
 
     fun syncExternalNav(
         sourceKind: SiteSourceKind,
@@ -122,42 +142,99 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
         if (!sourceChanged && !navChanged && state.hasLoadedLibraryOnce) {
             return
         }
-        val shouldSwitchToLibrary = browseNavVersion > 0 && navChanged
         val validOrders = SiteCatalog.sortOptionsFor(sourceKind).map { it.order }.toSet()
-        val resolvedOrder = when {
-            navChanged && initialOrder in validOrders -> initialOrder
-            sourceChanged -> SiteCatalog.defaultOrderFor(sourceKind)
-            state.selectedOrder in validOrders -> state.selectedOrder
-            else -> SiteCatalog.defaultOrderFor(sourceKind)
-        }
         val validCats = SiteCatalog.categoriesFor(sourceKind).map { it.id }.toSet()
-        val resolvedCat = when {
-            navChanged && initialCategoryId in validCats -> initialCategoryId
-            sourceChanged -> ""
-            state.selectedCategoryId in validCats -> state.selectedCategoryId
-            else -> ""
+        val rankOptions = rankKindOptionsFor(sourceKind)
+
+        // 从发现页点击快捷分类跳转过来时优先跳转目标分类；目标一致则保留当前页码
+        if (browseNavVersion > 0 && navChanged) {
+            syncJob?.cancel()
+            val resolvedOrder = if (initialOrder in validOrders) initialOrder else SiteCatalog.defaultOrderFor(sourceKind)
+            val resolvedCat = if (initialCategoryId in validCats) initialCategoryId else ""
+            val sameTargetAlreadyLoaded = !sourceChanged &&
+                state.books.isNotEmpty() &&
+                state.selectedCategoryId == resolvedCat &&
+                state.selectedOrder == resolvedOrder &&
+                !state.finishedOnly
+
+            _uiState.update {
+                it.copy(
+                    activeSourceKind = sourceKind,
+                    loadedBaseUrl = baseUrl,
+                    selectedSegment = 0,
+                    selectedCategoryId = resolvedCat,
+                    selectedOrder = resolvedOrder,
+                    finishedOnly = false,
+                    books = if (sourceChanged) emptyList() else it.books,
+                    rankBooks = if (sourceChanged) emptyList() else it.rankBooks,
+                    recommendItems = if (sourceChanged) emptyList() else it.recommendItems,
+                    selectedRankKindIndex = if (sourceChanged) 0 else it.selectedRankKindIndex,
+                    rankCurrentPage = if (sourceChanged) 1 else it.rankCurrentPage,
+                    hasLoadedRanksOnce = if (sourceChanged) false else it.hasLoadedRanksOnce,
+                    lastAppliedNavVersion = browseNavVersion,
+                    hasLoadedLibraryOnce = true
+                )
+            }
+            if (sameTargetAlreadyLoaded) {
+                persistBrowseMemory()
+            } else {
+                loadLibrary(page = 1, explicitUrl = null, isPullRefresh = false)
+            }
+            return
         }
 
+        // 首次进入书库或切换书源：从 DataStore 恢复上次浏览的分栏、筛选条件与页码
+        syncJob?.cancel()
+        libraryJob?.cancel()
+        rankJob?.cancel()
         _uiState.update {
             it.copy(
                 activeSourceKind = sourceKind,
                 loadedBaseUrl = baseUrl,
-                selectedSegment = if (shouldSwitchToLibrary) 0 else it.selectedSegment,
-                selectedCategoryId = resolvedCat,
-                selectedOrder = resolvedOrder,
-                finishedOnly = if (shouldSwitchToLibrary || sourceChanged) false else it.finishedOnly,
                 books = if (sourceChanged) emptyList() else it.books,
                 rankBooks = if (sourceChanged) emptyList() else it.rankBooks,
                 recommendItems = if (sourceChanged) emptyList() else it.recommendItems,
-                selectedRankKindIndex = if (sourceChanged) 0 else it.selectedRankKindIndex,
+                isLoadingLibrary = true,
+                libraryError = null,
+                libraryIsChallengeError = false,
                 hasLoadedRanksOnce = if (sourceChanged) false else it.hasLoadedRanksOnce,
                 lastAppliedNavVersion = browseNavVersion,
                 hasLoadedLibraryOnce = true
             )
         }
-        loadLibrary(page = 1, explicitUrl = null, isPullRefresh = false)
-        if (sourceChanged && _uiState.value.selectedSegment == 1) {
-            loadRankPage(rankKindIdx = 0, page = 1)
+        syncJob = viewModelScope.launch {
+            val saved = runCatching { repository.preferences.getBrowseMemory(sourceKind) }.getOrNull()
+            val restoredSegment = saved?.selectedSegment?.coerceIn(0, 1) ?: 0
+            val restoredCat = saved?.categoryId?.takeIf { it in validCats } ?: ""
+            val restoredOrder = saved?.order?.takeIf { it in validOrders } ?: SiteCatalog.defaultOrderFor(sourceKind)
+            val restoredFinished = saved?.finishedOnly ?: false
+            val restoredLibraryPage = saved?.libraryPage?.coerceAtLeast(1) ?: 1
+            val restoredRankIdx = saved?.rankKindIndex?.takeIf { it in rankOptions.indices } ?: 0
+            val restoredRankPage = saved?.rankPage?.coerceAtLeast(1) ?: 1
+
+            _uiState.update {
+                it.copy(
+                    activeSourceKind = sourceKind,
+                    loadedBaseUrl = baseUrl,
+                    selectedSegment = restoredSegment,
+                    selectedCategoryId = restoredCat,
+                    selectedOrder = restoredOrder,
+                    finishedOnly = restoredFinished,
+                    currentPage = restoredLibraryPage,
+                    totalPages = maxOf(1, restoredLibraryPage),
+                    selectedRankKindIndex = restoredRankIdx,
+                    rankCurrentPage = restoredRankPage,
+                    rankTotalPages = maxOf(1, restoredRankPage),
+                    isLoadingLibrary = restoredSegment == 0,
+                    isLoadingRanks = restoredSegment == 1,
+                    hasLoadedRanksOnce = false
+                )
+            }
+            if (restoredSegment == 1) {
+                loadRankPage(rankKindIdx = restoredRankIdx, page = restoredRankPage)
+            } else {
+                loadLibrary(page = restoredLibraryPage, explicitUrl = null, isPullRefresh = false)
+            }
         }
     }
 
@@ -165,9 +242,12 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
         val current = _uiState.value
         if (current.selectedSegment == segment) return
         _uiState.update { it.copy(selectedSegment = segment) }
-        if (segment == 1 && !current.hasLoadedRanksOnce && !current.isLoadingRanks) {
-            loadRankPage(current.selectedRankKindIndex, page = 1)
+        if (segment == 0 && current.books.isEmpty() && !current.isLoadingLibrary) {
+            loadLibrary(page = current.currentPage.coerceAtLeast(1), explicitUrl = null)
+        } else if (segment == 1 && !current.hasLoadedRanksOnce && !current.isLoadingRanks) {
+            loadRankPage(current.selectedRankKindIndex, page = current.rankCurrentPage.coerceAtLeast(1))
         }
+        persistBrowseMemory()
     }
 
     fun selectCategory(categoryId: String) {
@@ -311,6 +391,11 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
                     explicitUrl = explicitUrl
                 )
             }.onSuccess { paged ->
+                // 记忆页码超出站点当前总页数时自动回退至真实末页，避免陈旧页码显示空白
+                if (page > 1 && paged.books.isEmpty() && paged.totalPages in 1 until page) {
+                    loadLibrary(page = paged.totalPages, explicitUrl = null, isPullRefresh = isPullRefresh)
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         books = paged.books,
@@ -327,7 +412,9 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
                         libraryScrollResetVersion = if (isPullRefresh) it.libraryScrollResetVersion else it.libraryScrollResetVersion + 1
                     )
                 }
+                persistBrowseMemory()
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _uiState.update {
                     it.copy(
                         isLoadingLibrary = false,
@@ -370,6 +457,10 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
                         explicitUrl = explicitUrl
                     )
                 }.onSuccess { paged ->
+                    if (page > 1 && paged.books.isEmpty() && paged.totalPages in 1 until page) {
+                        loadRankPage(rankKindIdx = rankKindIdx, page = paged.totalPages, explicitUrl = null, isPullRefresh = isPullRefresh)
+                        return@launch
+                    }
                     _uiState.update {
                         it.copy(
                             rankBooks = paged.books,
@@ -390,7 +481,9 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
                             rankScrollResetVersion = if (isPullRefresh) it.rankScrollResetVersion else it.rankScrollResetVersion + 1
                         )
                     }
+                    persistBrowseMemory()
                 }.onFailure { err ->
+                    if (err is CancellationException) throw err
                     _uiState.update {
                         it.copy(
                             isLoadingRanks = false,
@@ -422,7 +515,9 @@ class BrowseViewModel(private val repository: BookRepository) : ViewModel() {
                                 rankScrollResetVersion = if (isPullRefresh) it.rankScrollResetVersion else it.rankScrollResetVersion + 1
                             )
                         }
+                        persistBrowseMemory()
                     }.onFailure { err ->
+                        if (err is CancellationException) throw err
                         _uiState.update {
                             it.copy(
                                 isLoadingRanks = false,
