@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.0.20] - 2026-12-19
+
+### English Summary
+
+#### Added
+- **Reader Controls & Interactive Reading**: Added per-reader brightness with "Follow System" mode, keep-screen-on toggle, top/bottom tap-to-page zones, hardware volume-key paging, a 5-speed smooth auto-reading floating bar, real-time clock and battery readout in the reader footer, layered system Back handling, and display-cutout safe-area adaptation.
+- **Batch Offline Caching**: Added "Cache Next 20 Chapters" in the reader and one-tap "Cache This Page" with cached-chapter badges on Book Details. Backed by a non-destructive Room migration (`v5 -> v6`), pinned offline chapters are protected from LRU eviction and support cross-mirror fallback matching.
+- **Remember Last Favorite Folder**: The favorite picker bottom sheet now defaults to the last folder you selected when saving a new book or author (already-favorited items remain in their current folder, and deleting a folder automatically clears stale memory).
+- **Library & Search Page Memory**: Library remembers filters and page position per source across cold starts (with out-of-range fallback). Search remembers the last visited page per keyword, shows page badges (`第N页`) on recent search pills, adds a "Resume Last Search" card on the empty screen, and provides a quick "Back to Page 1" action on results.
+- **Search Swipe Paging & Scroll-to-Top Button**: Added horizontal swipe paging with damped edge pills to Search results (matching Library), plus a unified floating "Back to Top" button across Discover, Library & Rankings, and Search.
+- **History Live Filtering & 5-Second Undo**: Added real-time local keyword filtering in History, a 5-second "Undo" snackbar after single-item deletions or unfavoriting, full list virtualization, and unified scrolling header behavior.
+- **Local JSON Backup & Merge Restore**: Added SAF-based full local JSON backup export and smart merge import in Settings (free of any embedded third-party source domains).
+
+#### Improved
+- **Thermal Reduction & Network Stability**: Rebuilt the built-in WebView fetch pipeline (removed short foreground auto-pause, separated HTML and image concurrency channels, enforced hard request abort timeouts, and added one-shot automatic retries on transient timeouts). Combined with a 50 MB Coil image disk cache and isolated reader paragraph recomposition, long reading sessions run noticeably cooler with far fewer request timeouts.
+- **Seamless Two-Stage Chapter Appending & Stable Anchors**: Next chapters begin two-stage pre-appending earlier near the end of the current chapter with explicit footer states for loading more pages, loading the next chapter, manual verification, retry, and manual continue. Reworked scroll anchoring and continuous multi-page catalog tracking to eliminate sudden jumps back to chapter top, cross-page chapter skips, and truncated long chapters.
+- **Book Details & Author Portfolio Polish**: Added last-page update checks for multi-page catalogs, pull-to-refresh and top-bar refresh on Book Details, a compact single-row catalog bar tailored for 360dp screens, and cross-source `sourceKind` propagation with full pagination on Author Portfolio screens.
+
+#### Fixed
+- **Reliability & Security Hardening**: Fixed reader status-bar restoration after closing the verification overlay, short final-chapter auto-reading loops, brightness slider snap-back on release, single-page catalog lock-in after clearing key chapters, accidental selection of collapsed groups in History, and multiple concurrency/deserialization edge cases across chapter cache, intro index, preferences, and local backups. Hardened host suffix matching, SQL `IN` chunking, and verification overlay crash/resource isolation.
+
+### 中文更新摘要
+
+#### 新增功能
+- **阅读器控制与交互全面升级**：新增独立亮度调节与「跟随系统」开关、屏幕常亮、上下区点屏翻页、音量键翻页、5 档丝滑自动阅读浮条、页脚实时时钟与电量显示、系统返回键分层退出以及挖孔屏幕安全区适配。
+- **批量离线缓存**：阅读器新增「缓存后续 20 章」，书籍详情页新增一键「缓存本页」与已缓存章节微标；基于本地数据库无损迁移（`v5 -> v6`），已离线章节享受防 LRU 淘汰保护并支持跨镜像兜底命中。
+- **收藏记住上次文件夹**：新增收藏时，底部收藏弹窗自动默认选中上一次使用的收藏文件夹（已收藏条目保持当前所在文件夹不变，删除文件夹时自动清理对应记忆）。
+- **书库与搜索页码记忆**：按书源独立记住书库页筛选条件与翻到的页码（支持冷启动恢复与越界自动回退）；搜索页按关键词记住上次翻到的页码，最近搜索胶囊显示 `第N页` 角标，空状态新增「继续上次搜索」快捷卡片，结果页提供「回第 1 页」入口。
+- **搜索结果页左右滑翻页与全站「回到顶部」按钮**：搜索结果页接入与书库一致的左右滑动翻页与阻尼边缘指示胶囊；发现页、书库与榜单页及搜索结果页统一新增悬浮「回到顶部」快捷按钮。
+- **足迹实时筛选与 5 秒撤销**：足迹页新增本地关键词实时过滤搜索、单条删除/取消收藏 5 秒「撤销」浮条一键恢复，并完成列表全量虚拟化与顶栏随滚统一交互。
+- **本地 JSON 完整备份与换机恢复**：设置页新增基于系统文件选择器（SAF）的本地 JSON 完整备份导出与智能合并导入（不包含任何第三方书源域名）。
+
+#### 体验与性能优化
+- **全链路降发热与网络稳定性根治**：重构内置 WebView 抓取通道（移除前台短时自动休眠、分离 HTML 与图片并发通道、引入硬超时请求中止与瞬时超时自动重试 1 次），结合 50 MB Coil 图片磁盘缓存与阅读器段落重组隔离，显著降低长时间阅读发热并减少频繁「网页请求超时」。
+- **阅读器无感两段式续章与长章防跳位**：提前触发下一章两段式无缝追加，并在章末补齐「加载后续内容 / 加载下一章 / 打开网页验证 / 点击重试 / 继续加载」完整反馈；重构滚动锚点与多页目录连续性追踪，消除滑动中突然跳回章首、跨页跳章与长章后半截缺页。
+- **详情页与作者页打磨**：多页目录支持真末页追更刷新，详情页新增下拉/顶栏刷新与紧凑单行目录栏（适配 360dp 小屏防折行裁剪），作者作品集完善跨源透传与完整分页。
+
+#### 问题修复与安全加固
+- **稳定性修复与边界加固**：修复验证浮层关闭后阅读器状态栏异常、短末章自动阅读循环、亮度滑块松手回弹、单页书清空关键章后目录无法返回、折叠分组误全选、以及多项缓存/简介索引/备份并发竞态与异常数值反序列化边界问题；加固主机后缀校验、SQL `IN` 分片查询以及验证浮层崩溃与资源隔离。
+
+---
+
 ## [2.0.11] - 2026-12-07
 
 ### English Summary

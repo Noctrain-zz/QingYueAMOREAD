@@ -51,12 +51,12 @@ val hasReleaseSigning = resolvedReleaseStoreFile != null &&
 
 val resolvedVersionCode = providers.gradleProperty("appVersionCode")
     .map { it.trim().toInt() }
-    .orElse(31)
+    .orElse(40)
     .get()
 val resolvedVersionName = providers.gradleProperty("appVersionName")
     .map { it.trim() }
     .filter { it.isNotEmpty() }
-    .orElse("2.0.11")
+    .orElse("2.0.20")
     .get()
 
 android {
